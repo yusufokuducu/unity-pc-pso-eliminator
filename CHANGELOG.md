@@ -2,6 +2,16 @@
 
 All notable changes to `com.yusufokuducu.pc-pso-eliminator` are documented in this file.
 
+## [2.0.1] - 2026-11-27
+
+### Fixed
+- **Unity `6000.6.0f1` `GraphicsStateCollection` & `com.unity.pipeline` `0.8.0-exp.1` Verification**:
+  - Pinned `versionDefines` to `com.unity.pipeline` `0.8.0-exp.1`, referenced `Unity.Pipeline.Attributes`, and fixed `[CliCommand]` attributes to the 2-argument signature with `Tags` (`pso_eliminator_harvest_build_scenes`, `pso_eliminator_inspect`, `pso_eliminator_autofix`).
+  - Fixed a Stage-1 warmup infinite loop in `AsyncPsoWarmupOrchestrator` on variants-only or mismatched-platform `GraphicsStateCollection` instances where `totalGraphicsStateCount == 0` kept `isWarmedUp == false`.
+  - Properly wired `WarmUpProgressively(..., traceCacheMisses)` and `WarmUp(..., traceCacheMisses)` under `UNITY_6000_5_OR_NEWER` (where `cacheMissCollection` is `null` until cache-miss tracing starts), added Unity 6000.0–6000.4 `UnityEngine.Experimental.Rendering.GraphicsStateCollection` namespace compatibility, set `qualityLevelName`/`graphicsDeviceType`/`runtimePlatform` to avoid mismatch warnings, and added `importedCacheMissCollection` support for offline player cache-miss files.
+  - Updated `SceneShaderVariantHarvester` to read URP 17.5 `m_ShadowCascadeCount` and inspect primary SRP subshaders via `ShaderUtil.GetShaderData` so headless batchmode CI harvests all `DepthOnly`, `DepthNormals`, `MotionVectors`, `GBuffer`, and `ShadowCaster` passes.
+  - Added missing `#pragma vertex` / `#pragma fragment` directives to EditMode test shaders and updated `.NET 8` stubs to reflect real Unity 6.5+ `cacheMissCollection` lifecycle.
+
 ## [2.0.0] - 2026-11-26
 
 ### Added

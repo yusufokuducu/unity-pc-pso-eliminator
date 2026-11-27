@@ -8,6 +8,9 @@ using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
+#if UNITY_6000_0_OR_NEWER && !UNITY_6000_5_OR_NEWER
+using GraphicsStateCollection = UnityEngine.Experimental.Rendering.GraphicsStateCollection;
+#endif
 using YusufOkuducu.PcPsoEliminator.Editor;
 
 namespace YusufOkuducu.PcPsoEliminator.Tests
@@ -42,6 +45,8 @@ Shader ""Custom/PsoTestMultiPassLit""
             Name ""UniversalForward""
             Tags { ""LightMode"" = ""UniversalForward"" }
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
             #pragma multi_compile _ _FORWARD_PLUS
             #pragma multi_compile _ DOTS_INSTANCING_ON
@@ -55,6 +60,8 @@ Shader ""Custom/PsoTestMultiPassLit""
             Name ""ShadowCaster""
             Tags { ""LightMode"" = ""ShadowCaster"" }
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             float4 vert() : SV_Position { return 0; }
             float4 frag() : SV_Target { return 0; }
             ENDHLSL
@@ -64,6 +71,8 @@ Shader ""Custom/PsoTestMultiPassLit""
             Name ""DepthOnly""
             Tags { ""LightMode"" = ""DepthOnly"" }
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             float4 vert() : SV_Position { return 0; }
             float4 frag() : SV_Target { return 0; }
             ENDHLSL
@@ -73,6 +82,8 @@ Shader ""Custom/PsoTestMultiPassLit""
             Name ""DepthNormals""
             Tags { ""LightMode"" = ""DepthNormals"" }
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             float4 vert() : SV_Position { return 0; }
             float4 frag() : SV_Target { return 0; }
             ENDHLSL
@@ -82,6 +93,8 @@ Shader ""Custom/PsoTestMultiPassLit""
             Name ""GBuffer""
             Tags { ""LightMode"" = ""UniversalGBuffer"" }
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             float4 vert() : SV_Position { return 0; }
             float4 frag() : SV_Target { return 0; }
             ENDHLSL
@@ -91,6 +104,8 @@ Shader ""Custom/PsoTestMultiPassLit""
             Name ""MotionVectors""
             Tags { ""LightMode"" = ""MotionVectors"" }
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             float4 vert() : SV_Position { return 0; }
             float4 frag() : SV_Target { return 0; }
             ENDHLSL
@@ -100,6 +115,8 @@ Shader ""Custom/PsoTestMultiPassLit""
             Name ""Meta""
             Tags { ""LightMode"" = ""Meta"" }
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             float4 vert() : SV_Position { return 0; }
             float4 frag() : SV_Target { return 0; }
             ENDHLSL
@@ -114,18 +131,38 @@ Shader ""Custom/PsoTestMultiPassLit""
             var manifest = ScriptableObject.CreateInstance<PsoWarmupManifest>();
             Shader testShader = ShaderUtil.CreateShaderAsset(MultiPassUrpTestShaderSource, false);
             var mat = new Material(testShader);
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            GraphicsStateCollection gsc = null;
+            GraphicsStateCollection importedMisses = null;
+#endif
             try
             {
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
-                var gsc = new GraphicsStateCollection();
-                gsc.cacheMissCollection.AddVariant(mat, new PassIdentifier(0u, 5u));
+                gsc = new GraphicsStateCollection();
+                GraphicsStatePsoTracer.ConfigureForCurrentEnvironment(gsc);
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                gsc.WarmUp(default, true).Complete();
+                if (gsc.cacheMissCollection != null)
+                {
+                    gsc.cacheMissCollection.AddVariant(mat, new PassIdentifier(0u, 5u));
+                }
+                else
+#endif
+                {
+                    importedMisses = new GraphicsStateCollection();
+                    GraphicsStatePsoTracer.ConfigureForCurrentEnvironment(importedMisses);
+                    importedMisses.AddVariant(mat, new PassIdentifier(0u, 5u));
+                    manifest.importedCacheMissCollection = importedMisses;
+                }
                 manifest.graphicsStateCollection = gsc;
 #endif
                 var orchestrator = go.AddComponent<AsyncPsoWarmupOrchestrator>();
                 orchestrator.BeginWarmup(manifest);
                 // Complete warmup first
-                while (!orchestrator.IsCompleted)
+                int warmupSafety = 0;
+                while (!orchestrator.IsCompleted && warmupSafety++ < 64)
                     orchestrator.ExecuteFrameBudgetedWarmupStep();
+                Assert.IsTrue(orchestrator.IsCompleted, "Warmup orchestrator should complete without deadlocking on variants-only GraphicsStateCollection.");
 
                 for (int i = 0; i < 30; i++)
                 {
@@ -143,6 +180,18 @@ Shader ""Custom/PsoTestMultiPassLit""
             }
             finally
             {
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                if (gsc != null)
+                {
+                    if (gsc.cacheMissCollection != null && gsc.cacheMissCollection.isTracing)
+                        gsc.cacheMissCollection.EndTrace();
+                    gsc.EraseCacheMissCollection();
+                }
+#endif
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+                if (importedMisses != null) UnityEngine.Object.DestroyImmediate(importedMisses);
+                if (gsc != null) UnityEngine.Object.DestroyImmediate(gsc);
+#endif
                 UnityEngine.Object.DestroyImmediate(mat);
                 UnityEngine.Object.DestroyImmediate(testShader);
                 UnityEngine.Object.DestroyImmediate(manifest);
@@ -244,6 +293,9 @@ Shader ""Custom/PsoTestMultiPassLit""
             Shader multiPassShader = ShaderUtil.CreateShaderAsset(MultiPassUrpTestShaderSource, false);
             var mat = new Material(multiPassShader) { name = "TestMultiPassLit" };
             var svc = new ShaderVariantCollection();
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            GraphicsStateCollection gsc = null;
+#endif
             try
             {
                 manifest.renderTargetProfiles.Clear();
@@ -258,7 +310,8 @@ Shader ""Custom/PsoTestMultiPassLit""
                 manifest.variantCollection = svc;
 
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
-                var gsc = new GraphicsStateCollection();
+                gsc = new GraphicsStateCollection();
+                GraphicsStatePsoTracer.ConfigureForCurrentEnvironment(gsc);
                 gsc.AddVariant(mat, new PassIdentifier(0u, 0u));
                 manifest.graphicsStateCollection = gsc;
 #endif
@@ -289,6 +342,17 @@ Shader ""Custom/PsoTestMultiPassLit""
             }
             finally
             {
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                if (gsc != null)
+                {
+                    if (gsc.cacheMissCollection != null && gsc.cacheMissCollection.isTracing)
+                        gsc.cacheMissCollection.EndTrace();
+                    gsc.EraseCacheMissCollection();
+                }
+#endif
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+                if (gsc != null) UnityEngine.Object.DestroyImmediate(gsc);
+#endif
                 UnityEngine.Object.DestroyImmediate(svc);
                 UnityEngine.Object.DestroyImmediate(mat);
                 UnityEngine.Object.DestroyImmediate(multiPassShader);
@@ -358,6 +422,10 @@ Shader ""Custom/PsoTestMultiPassLit""
             var manifest = ScriptableObject.CreateInstance<PsoWarmupManifest>();
             Shader validShader = ShaderUtil.CreateShaderAsset(MultiPassUrpTestShaderSource, false);
             var validMat = new Material(validShader) { name = "ValidMat" };
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            GraphicsStateCollection gsc = null;
+            GraphicsStateCollection importedMisses = null;
+#endif
             try
             {
                 manifest.msaaSampleCounts.Clear();
@@ -368,8 +436,22 @@ Shader ""Custom/PsoTestMultiPassLit""
                 manifest.hardwareDrawWarmupMaterials.Add(validMat); // duplicate
 
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
-                var gsc = new GraphicsStateCollection();
-                gsc.cacheMissCollection.AddVariant(validMat, new PassIdentifier(0u, 3u));
+                gsc = new GraphicsStateCollection();
+                GraphicsStatePsoTracer.ConfigureForCurrentEnvironment(gsc);
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                gsc.WarmUp(default, true).Complete();
+                if (gsc.cacheMissCollection != null)
+                {
+                    gsc.cacheMissCollection.AddVariant(validMat, new PassIdentifier(0u, 3u));
+                }
+                else
+#endif
+                {
+                    importedMisses = new GraphicsStateCollection();
+                    GraphicsStatePsoTracer.ConfigureForCurrentEnvironment(importedMisses);
+                    importedMisses.AddVariant(validMat, new PassIdentifier(0u, 3u));
+                    manifest.importedCacheMissCollection = importedMisses;
+                }
                 manifest.graphicsStateCollection = gsc;
 #endif
 
@@ -393,7 +475,7 @@ Shader ""Custom/PsoTestMultiPassLit""
                 Assert.AreEqual(2, fix.invalidMaterialsRemoved);
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
                 Assert.AreEqual(1, fix.cacheMissesMerged);
-                Assert.AreEqual(1, manifest.graphicsStateCollection.totalGraphicsStateCount);
+                Assert.AreEqual(1, Math.Max(manifest.graphicsStateCollection.totalGraphicsStateCount, manifest.graphicsStateCollection.variantCount));
 #endif
                 Assert.AreEqual(1, manifest.harvestedRecords.Count);
                 Assert.AreEqual(1, manifest.hardwareDrawWarmupMaterials.Count);
@@ -406,6 +488,18 @@ Shader ""Custom/PsoTestMultiPassLit""
             }
             finally
             {
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                if (gsc != null)
+                {
+                    if (gsc.cacheMissCollection != null && gsc.cacheMissCollection.isTracing)
+                        gsc.cacheMissCollection.EndTrace();
+                    gsc.EraseCacheMissCollection();
+                }
+#endif
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+                if (importedMisses != null) UnityEngine.Object.DestroyImmediate(importedMisses);
+                if (gsc != null) UnityEngine.Object.DestroyImmediate(gsc);
+#endif
                 UnityEngine.Object.DestroyImmediate(validMat);
                 UnityEngine.Object.DestroyImmediate(validShader);
                 UnityEngine.Object.DestroyImmediate(manifest);
@@ -428,7 +522,7 @@ Shader ""Custom/PsoTestMultiPassLit""
                 string initRes = PsoEliminatorMcpBridge.HandleJsonRpcRequest(
                     @"{""jsonrpc"":""2.0"",""id"":1,""method"":""initialize""}", manifest);
                 StringAssert.Contains(@"""protocolVersion"":""2024-11-05""", initRes);
-                StringAssert.Contains(@"""version"":""2.0.0""", initRes);
+                StringAssert.Contains(@"""version"":""2.0.1""", initRes);
 
                 Assert.AreEqual(string.Empty, PsoEliminatorMcpBridge.HandleJsonRpcRequest(
                     @"{""jsonrpc"":""2.0"",""method"":""notifications/initialized""}", manifest));

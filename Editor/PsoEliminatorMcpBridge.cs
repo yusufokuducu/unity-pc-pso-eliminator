@@ -5,6 +5,9 @@ using System.Text;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
+#if UNITY_6000_0_OR_NEWER && !UNITY_6000_5_OR_NEWER
+using GraphicsStateCollection = UnityEngine.Experimental.Rendering.GraphicsStateCollection;
+#endif
 
 namespace YusufOkuducu.PcPsoEliminator.Editor
 {
@@ -53,7 +56,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
     public static class PsoEliminatorMcpBridge
     {
         public const string ServerName = "unity-pc-pso-eliminator";
-        public const string PackageVersion = "2.0.0";
+        public const string PackageVersion = "2.0.1";
         public const string McpProtocolVersion = "2024-11-05";
         public const string LatestReportResourceUri = "mcp://unity-pc-pso-eliminator/latest-report";
 
@@ -73,7 +76,11 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
 
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
             if (manifest.graphicsStateCollection != null)
-                h.graphicsStateCount = manifest.graphicsStateCollection.totalGraphicsStateCount;
+            {
+                h.graphicsStateCount = Math.Max(
+                    manifest.graphicsStateCollection.totalGraphicsStateCount,
+                    manifest.graphicsStateCollection.variantCount);
+            }
 #endif
 
             var shaderSet = new HashSet<string>(StringComparer.Ordinal);
@@ -172,6 +179,17 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             if (manifest.graphicsStateCollection != null)
             {
                 int merged = GraphicsStatePsoTracer.MergeCacheMissesIntoCollection(manifest.graphicsStateCollection);
+                if (manifest.importedCacheMissCollection != null)
+                {
+                    int importedMerged = GraphicsStatePsoTracer.MergeCacheMissesIntoCollection(
+                        manifest.graphicsStateCollection,
+                        manifest.importedCacheMissCollection);
+                    if (importedMerged > 0)
+                    {
+                        merged += importedMerged;
+                        manifest.importedCacheMissCollection.ClearVariants();
+                    }
+                }
                 if (merged > 0)
                 {
                     report.cacheMissesMerged = merged;
@@ -466,9 +484,11 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             var sb = new StringBuilder(512);
             sb.Append("{\"cacheMisses\":[");
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
-            if (manifest != null && manifest.graphicsStateCollection != null)
+            if (manifest != null && (manifest.graphicsStateCollection != null || manifest.importedCacheMissCollection != null))
             {
-                List<PsoCacheMissRecord> misses = GraphicsStatePsoTracer.InspectCacheMisses(manifest.graphicsStateCollection);
+                List<PsoCacheMissRecord> misses = GraphicsStatePsoTracer.InspectCacheMisses(
+                    manifest.graphicsStateCollection,
+                    manifest.importedCacheMissCollection);
                 for (int i = 0; i < misses.Count; i++)
                 {
                     if (i > 0) sb.Append(',');

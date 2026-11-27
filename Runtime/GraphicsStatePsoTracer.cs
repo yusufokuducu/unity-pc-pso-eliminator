@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
+#if UNITY_6000_0_OR_NEWER && !UNITY_6000_5_OR_NEWER
+using GraphicsStateCollection = UnityEngine.Experimental.Rendering.GraphicsStateCollection;
+#endif
 
 namespace YusufOkuducu.PcPsoEliminator
 {
@@ -32,13 +35,25 @@ namespace YusufOkuducu.PcPsoEliminator
             _activeCollection = existing ?? new GraphicsStateCollection();
         }
 
+        public static void ConfigureForCurrentEnvironment(GraphicsStateCollection collection)
+        {
+            if (collection == null)
+                return;
+
+            collection.graphicsDeviceType = SystemInfo.graphicsDeviceType;
+            collection.runtimePlatform = Application.platform;
+            string[] qualityNames = QualitySettings.names;
+            int qIdx = QualitySettings.GetQualityLevel();
+            if (qualityNames != null && qIdx >= 0 && qIdx < qualityNames.Length)
+                collection.qualityLevelName = qualityNames[qIdx];
+        }
+
         public bool BeginLiveTrace()
         {
             if (_activeCollection == null)
                 _activeCollection = new GraphicsStateCollection();
 
-            _activeCollection.graphicsDeviceType = SystemInfo.graphicsDeviceType;
-            _activeCollection.runtimePlatform = Application.platform;
+            ConfigureForCurrentEnvironment(_activeCollection);
             return _activeCollection.BeginTrace();
         }
 
@@ -57,26 +72,21 @@ namespace YusufOkuducu.PcPsoEliminator
         }
 
         /// <summary>
-        /// Reads Unity 6's runtime GraphicsStateCollection.cacheMissCollection to pinpoint exact
-        /// un-warmed PSOs that caused DX12/Vulkan compilation stutters during gameplay.
+        /// Inspects all shader variants and graphics state counts stored in a GraphicsStateCollection.
         /// </summary>
-        public static List<PsoCacheMissRecord> InspectCacheMisses(GraphicsStateCollection sourceCollection)
+        public static List<PsoCacheMissRecord> InspectCollectionVariants(GraphicsStateCollection collection)
         {
             var results = new List<PsoCacheMissRecord>();
-            if (sourceCollection == null)
+            if (collection == null || collection.variantCount <= 0)
                 return results;
 
-            GraphicsStateCollection misses = sourceCollection.cacheMissCollection;
-            if (misses == null || misses.variantCount <= 0)
-                return results;
-
-            var variants = new List<GraphicsStateCollection.ShaderVariant>(misses.variantCount);
-            misses.GetVariants(variants);
+            var variants = new List<GraphicsStateCollection.ShaderVariant>(collection.variantCount);
+            collection.GetVariants(variants);
 
             for (int i = 0; i < variants.Count; i++)
             {
                 GraphicsStateCollection.ShaderVariant v = variants[i];
-                int stateCount = misses.GetGraphicsStateCountForVariant(v);
+                int stateCount = collection.GetGraphicsStateCountForVariant(v);
                 string[] kwNames = ExtractLocalKeywordNames(v.keywords);
 
                 results.Add(new PsoCacheMissRecord
@@ -93,20 +103,71 @@ namespace YusufOkuducu.PcPsoEliminator
         }
 
         /// <summary>
-        /// Merges any runtime cache-miss PSOs into the target GraphicsStateCollection and clears the miss log.
+        /// Reads Unity 6.5+'s runtime GraphicsStateCollection.cacheMissCollection (or an imported cache-miss
+        /// collection loaded from a player build) to pinpoint exact un-warmed PSOs causing DX12/Vulkan stutters.
         /// </summary>
-        public static int MergeCacheMissesIntoCollection(GraphicsStateCollection target)
+        public static List<PsoCacheMissRecord> InspectCacheMisses(
+            GraphicsStateCollection sourceCollection,
+            GraphicsStateCollection externalMissCollection = null)
         {
-            if (target == null || target.cacheMissCollection == null)
+            if (externalMissCollection != null && externalMissCollection.variantCount > 0)
+                return InspectCollectionVariants(externalMissCollection);
+
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+            if (sourceCollection == null)
+                return new List<PsoCacheMissRecord>();
+
+            return InspectCollectionVariants(sourceCollection.cacheMissCollection);
+#else
+            return new List<PsoCacheMissRecord>();
+#endif
+        }
+
+        /// <summary>
+        /// Merges runtime cache-miss PSOs (either Unity 6.5+ native cacheMissCollection or an imported player
+        /// cache-miss collection) into the target GraphicsStateCollection and clears the miss log.
+        /// </summary>
+        public static int MergeCacheMissesIntoCollection(
+            GraphicsStateCollection target,
+            GraphicsStateCollection externalMissCollection = null)
+        {
+            if (target == null)
                 return 0;
 
-            int missedStates = target.cacheMissCollection.totalGraphicsStateCount;
-            if (missedStates <= 0)
+            bool usingNativeCacheMiss = false;
+            GraphicsStateCollection misses = externalMissCollection;
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+            if (misses == null && target.cacheMissCollection != null)
+            {
+                misses = target.cacheMissCollection;
+                usingNativeCacheMiss = true;
+            }
+#endif
+            if (misses == null)
                 return 0;
 
-            target.Append(target.cacheMissCollection);
-            target.EraseCacheMissCollection();
-            return missedStates;
+            if (misses.isTracing)
+                misses.EndTrace();
+
+            int missedEntries = Math.Max(misses.totalGraphicsStateCount, misses.variantCount);
+            if (missedEntries <= 0)
+                return 0;
+
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+            target.Append(misses);
+            if (usingNativeCacheMiss)
+                target.EraseCacheMissCollection();
+#else
+            var variants = new List<GraphicsStateCollection.ShaderVariant>(misses.variantCount);
+            misses.GetVariants(variants);
+            for (int i = 0; i < variants.Count; i++)
+            {
+                GraphicsStateCollection.ShaderVariant v = variants[i];
+                if (v.shader != null)
+                    target.AddVariant(v.shader, v.passId, v.keywords);
+            }
+#endif
+            return missedEntries;
         }
 
         private static string[] ExtractLocalKeywordNames(LocalKeyword[] keywords)

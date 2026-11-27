@@ -1,6 +1,6 @@
 {
   "name": "com.yusufokuducu.pc-pso-eliminator",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "displayName": "PC DX12/Vulkan PSO Stutter Eliminator & GraphicsStateCollection Prewarmer",
   "description": "Eliminates DirectX 12 and Vulkan Pipeline State Object (PSO) compilation micro-stutters on PC via Unity 6 GraphicsStateCollection live tracing & cache-miss attribution, Build-Scene dependency + URP 17/HDRP global keyword harvesting, full SRP pass (DepthNormals & MotionVectors) GPU-synced progressive warmup, virtualized UI Toolkit Painter2D dashboard, and dual-channel Live MCP Server.",
   "unity": "2022.3",

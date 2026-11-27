@@ -5,6 +5,9 @@ using Unity.Jobs;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
+#if UNITY_6000_0_OR_NEWER && !UNITY_6000_5_OR_NEWER
+using GraphicsStateCollection = UnityEngine.Experimental.Rendering.GraphicsStateCollection;
+#endif
 
 namespace YusufOkuducu.PcPsoEliminator
 {
@@ -54,6 +57,10 @@ namespace YusufOkuducu.PcPsoEliminator
         private int _currentMaterialIndex;
         private bool _isWarmingUp;
         private bool _isCompleted;
+        private bool _gscStageCompleted;
+        private bool _gscWarmupDispatched;
+        private int _lastGscCompletedCount;
+        private bool _cacheMissTraceRequested;
         private float _rollingFrameMs;
         private int _baselineFramesObserved;
 
@@ -76,7 +83,7 @@ namespace YusufOkuducu.PcPsoEliminator
                 if (manifest.graphicsStateCollection != null)
                 {
                     totalGsc = manifest.graphicsStateCollection.totalGraphicsStateCount;
-                    warmedGsc = manifest.graphicsStateCollection.completedWarmupCount;
+                    warmedGsc = _gscStageCompleted ? totalGsc : manifest.graphicsStateCollection.completedWarmupCount;
                 }
 #endif
                 int totalSvc = manifest.variantCollection != null ? manifest.variantCollection.variantCount : 0;
@@ -115,6 +122,10 @@ namespace YusufOkuducu.PcPsoEliminator
             _currentMaterialIndex = 0;
             _isCompleted = false;
             _isWarmingUp = true;
+            _gscStageCompleted = false;
+            _gscWarmupDispatched = false;
+            _lastGscCompletedCount = -1;
+            _cacheMissTraceRequested = false;
         }
 
         public void ResetHitchDetector()
@@ -150,16 +161,82 @@ namespace YusufOkuducu.PcPsoEliminator
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
             // Stage 1: Native Unity 6 GraphicsStateCollection JobHandle progressive warmup
             GraphicsStateCollection gsc = manifest.graphicsStateCollection;
-            if (gsc != null && !gsc.isWarmedUp)
+            if (gsc != null && !_gscStageCompleted)
             {
-                if (_activeWarmupJob.IsCompleted)
+                if (!_activeWarmupJob.IsCompleted)
                 {
-                    _activeWarmupJob.Complete();
-                    _activeWarmupJob = gsc.WarmUpProgressively(Mathf.Max(1, variantsPerStep), default);
+                    OnWarmupProgress?.Invoke(ProgressNormalized);
+                    return;
                 }
 
-                OnWarmupProgress?.Invoke(ProgressNormalized);
-                return;
+                _activeWarmupJob.Complete();
+
+                if (_gscWarmupDispatched)
+                {
+                    int nowCompleted = gsc.completedWarmupCount;
+                    if (gsc.isWarmedUp || gsc.totalGraphicsStateCount <= 0 || nowCompleted <= _lastGscCompletedCount)
+                    {
+                        _gscStageCompleted = true;
+                    }
+                    _lastGscCompletedCount = nowCompleted;
+                }
+
+                if (!_gscStageCompleted)
+                {
+                    if (gsc.isWarmedUp)
+                    {
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                        if (monitorRuntimeHitches && !_cacheMissTraceRequested && !gsc.isTracingCacheMisses && gsc.cacheMissCollection == null)
+                        {
+                            _activeWarmupJob = gsc.WarmUp(default, true);
+                            _cacheMissTraceRequested = true;
+                            _gscWarmupDispatched = true;
+                            _lastGscCompletedCount = gsc.completedWarmupCount;
+                            OnWarmupProgress?.Invoke(ProgressNormalized);
+                            return;
+                        }
+#endif
+                        _gscStageCompleted = true;
+                    }
+                    else if (gsc.totalGraphicsStateCount <= 0)
+                    {
+                        // Variants-only or empty GraphicsStateCollection: run a single warmup pass so Stage 1 never deadlocks
+                        if (gsc.variantCount > 0 || monitorRuntimeHitches)
+                        {
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                            bool enableMissTrace = monitorRuntimeHitches && !gsc.isTracingCacheMisses && gsc.cacheMissCollection == null;
+                            _activeWarmupJob = gsc.WarmUp(default, enableMissTrace);
+                            if (enableMissTrace)
+                                _cacheMissTraceRequested = true;
+#else
+                            _activeWarmupJob = gsc.WarmUp(default);
+#endif
+                            _gscWarmupDispatched = true;
+                            _lastGscCompletedCount = gsc.completedWarmupCount;
+                            OnWarmupProgress?.Invoke(ProgressNormalized);
+                            return;
+                        }
+
+                        _gscStageCompleted = true;
+                    }
+                    else
+                    {
+                        int step = Mathf.Max(1, variantsPerStep);
+                        _lastGscCompletedCount = gsc.completedWarmupCount;
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+                        bool isFinalBatch = (_lastGscCompletedCount + step) >= gsc.totalGraphicsStateCount;
+                        bool enableMissTrace = monitorRuntimeHitches && isFinalBatch && !gsc.isTracingCacheMisses;
+                        _activeWarmupJob = gsc.WarmUpProgressively(step, default, enableMissTrace);
+                        if (enableMissTrace)
+                            _cacheMissTraceRequested = true;
+#else
+                        _activeWarmupJob = gsc.WarmUpProgressively(step, default);
+#endif
+                        _gscWarmupDispatched = true;
+                        OnWarmupProgress?.Invoke(ProgressNormalized);
+                        return;
+                    }
+                }
             }
 #endif
 
@@ -277,9 +354,11 @@ namespace YusufOkuducu.PcPsoEliminator
                 string shaderSummary = string.Empty;
 
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
-                if (manifest != null && manifest.graphicsStateCollection != null)
+                if (manifest != null && (manifest.graphicsStateCollection != null || manifest.importedCacheMissCollection != null))
                 {
-                    List<PsoCacheMissRecord> misses = GraphicsStatePsoTracer.InspectCacheMisses(manifest.graphicsStateCollection);
+                    List<PsoCacheMissRecord> misses = GraphicsStatePsoTracer.InspectCacheMisses(
+                        manifest.graphicsStateCollection,
+                        manifest.importedCacheMissCollection);
                     for (int i = 0; i < misses.Count; i++)
                         cacheMissStates += Math.Max(1, misses[i].missedGraphicsStateCount);
                     if (misses.Count > 0)
@@ -448,6 +527,14 @@ namespace YusufOkuducu.PcPsoEliminator
 
         private void OnDestroy()
         {
+#if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
+            if (manifest != null && manifest.graphicsStateCollection != null &&
+                manifest.graphicsStateCollection.isTracingCacheMisses &&
+                manifest.graphicsStateCollection.cacheMissCollection != null)
+            {
+                manifest.graphicsStateCollection.cacheMissCollection.EndTrace();
+            }
+#endif
             ReleaseOffscreenResources();
         }
     }

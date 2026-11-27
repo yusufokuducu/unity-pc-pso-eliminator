@@ -211,6 +211,12 @@ namespace UnityEngine
         public static FogMode fogMode { get; set; } = FogMode.ExponentialSquared;
     }
 
+    public static class QualitySettings
+    {
+        public static string[] names { get; } = { "Low", "Medium", "High", "Ultra" };
+        public static int GetQualityLevel() => 2;
+    }
+
     [AttributeUsage(AttributeTargets.Class)]
     public sealed class DisallowMultipleComponent : Attribute { }
 
@@ -457,15 +463,18 @@ namespace UnityEngine.Rendering
         private GraphicsStateCollection _cacheMisses;
         private int _completedWarmup;
         private bool _isTracing;
+        private bool _isTracingCacheMisses;
 
         public GraphicsDeviceType graphicsDeviceType { get; set; }
         public UnityEngine.RuntimePlatform runtimePlatform { get; set; }
+        public string qualityLevelName { get; set; }
         public bool isTracing => _isTracing;
+        public bool isTracingCacheMisses => _isTracingCacheMisses;
         public int variantCount => _variants.Count;
         public int totalGraphicsStateCount => _variants.Count;
         public int completedWarmupCount => _completedWarmup;
         public bool isWarmedUp => _completedWarmup >= totalGraphicsStateCount;
-        public GraphicsStateCollection cacheMissCollection => _cacheMisses ?? (_cacheMisses = new GraphicsStateCollection());
+        public GraphicsStateCollection cacheMissCollection => _cacheMisses;
 
         public bool BeginTrace() { _isTracing = true; return true; }
         public void EndTrace() { _isTracing = false; }
@@ -520,12 +529,31 @@ namespace UnityEngine.Rendering
 
         public void EraseCacheMissCollection()
         {
-            _cacheMisses?.ClearVariants();
+            _cacheMisses = null;
+            _isTracingCacheMisses = false;
         }
 
-        public JobHandle WarmUpProgressively(int count, JobHandle dependency = default)
+        public JobHandle WarmUp(JobHandle dependency = default, bool traceCacheMisses = false)
+        {
+            _completedWarmup = totalGraphicsStateCount;
+            if (traceCacheMisses)
+            {
+                _cacheMisses = _cacheMisses ?? new GraphicsStateCollection();
+                _cacheMisses.BeginTrace();
+                _isTracingCacheMisses = true;
+            }
+            return default;
+        }
+
+        public JobHandle WarmUpProgressively(int count, JobHandle dependency = default, bool traceCacheMisses = false)
         {
             _completedWarmup = Math.Min(totalGraphicsStateCount, _completedWarmup + Math.Max(1, count));
+            if (traceCacheMisses)
+            {
+                _cacheMisses = _cacheMisses ?? new GraphicsStateCollection();
+                _cacheMisses.BeginTrace();
+                _isTracingCacheMisses = true;
+            }
             return default;
         }
     }
@@ -552,8 +580,7 @@ namespace Unity.Pipeline.Commands
     {
         public bool MainThreadRequired { get; set; } = true;
         public string[] Tags { get; set; }
-        public CliCommandAttribute(string name, string description = "") { }
-        public CliCommandAttribute(string group, string name, string description = "") { }
+        public CliCommandAttribute(string name, string description) { }
     }
 
     [AttributeUsage(AttributeTargets.Parameter)]
@@ -603,8 +630,30 @@ namespace UnityEditor
         public static bool isProSkin => true;
     }
 
+    public sealed class ShaderData
+    {
+        public sealed class Pass
+        {
+            public string Name { get; set; }
+            public bool IsGrabPass { get; set; }
+            public ShaderTagId FindTagValue(ShaderTagId tagName) => new ShaderTagId(string.Empty);
+        }
+
+        public sealed class Subshader
+        {
+            public int PassCount => 0;
+            public Pass GetPass(int index) => null;
+        }
+
+        public int ActiveSubshaderIndex => 0;
+        public int SubshaderCount => 0;
+        public Subshader GetSubshader(int index) => null;
+    }
+
     public static class ShaderUtil
     {
+        public static ShaderData GetShaderData(UnityEngine.Shader shader) => null;
+
         public static UnityEngine.Shader CreateShaderAsset(string source, bool performUpkeep = false)
         {
             string shaderName = "Custom/GeneratedTestShader";

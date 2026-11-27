@@ -7,6 +7,9 @@ using System.Text;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
+#if UNITY_6000_0_OR_NEWER && !UNITY_6000_5_OR_NEWER
+using GraphicsStateCollection = UnityEngine.Experimental.Rendering.GraphicsStateCollection;
+#endif
 
 namespace YusufOkuducu.PcPsoEliminator.Editor
 {
@@ -231,7 +234,8 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 if (typeName.IndexOf("UniversalRenderPipelineAsset", StringComparison.Ordinal) >= 0)
                 {
                     bool mainShadows = ReadBool(pipeline, t, flags, "supportsMainLightShadows", "m_MainLightShadowsSupported", true);
-                    int cascades = ReadInt(pipeline, t, flags, "mainLightShadowCascadesCount", "m_MainLightShadowCascadesCount", 4);
+                    int cascades = ReadInt(pipeline, t, flags, "shadowCascadeCount", "m_ShadowCascadeCount",
+                        ReadInt(pipeline, t, flags, "mainLightShadowCascadesCount", "m_MainLightShadowCascadesCount", 4));
                     if (mainShadows)
                     {
                         AddKw(cascades > 1 ? "_MAIN_LIGHT_SHADOWS_CASCADE" : "_MAIN_LIGHT_SHADOWS");
@@ -337,15 +341,14 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             {
                 manifest.graphicsStateCollection = new GraphicsStateCollection
                 {
-                    name = "HarvestedGraphicsStateCollection",
-                    graphicsDeviceType = SystemInfo.graphicsDeviceType,
-                    runtimePlatform = Application.platform
+                    name = "HarvestedGraphicsStateCollection"
                 };
             }
             else
             {
                 manifest.graphicsStateCollection.ClearVariants();
             }
+            GraphicsStatePsoTracer.ConfigureForCurrentEnvironment(manifest.graphicsStateCollection);
 #endif
 
             manifest.variantCollection = svc;
@@ -385,16 +388,62 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     string[] combinedKeywords = CombineMaterialAndGlobalKeywords(mat.shader, mat.shaderKeywords, manifest.activePipelineGlobalKeywords);
                     string matPath = AssetDatabase.GetAssetPath(mat);
 
-                    // 1. Inspect all concrete shader passes (including URP DepthOnly, DepthNormals, MotionVectors, HDRP GBuffer/DepthForwardOnly)
+                    // 1. Inspect all concrete shader passes (including URP DepthOnly, DepthNormals, MotionVectors, HDRP GBuffer/DepthForwardOnly).
+                    // Use ShaderUtil.GetShaderData when available so headless/batchmode CI inspects the primary SRP SubShader (Sub[0])
+                    // instead of Unity's 1-pass NullGfxDevice fallback SubShader.
+                    uint targetSubshaderIdx = 0u;
                     int shaderPassCount = mat.passCount;
+                    ShaderData shaderData = ShaderUtil.GetShaderData(mat.shader);
+                    ShaderData.Subshader primarySubshader = null;
+                    if (shaderData != null && shaderData.SubshaderCount > 0)
+                    {
+                        int bestSub = Math.Max(0, Math.Min(shaderData.SubshaderCount - 1, shaderData.ActiveSubshaderIndex));
+                        ShaderData.Subshader activeSub = shaderData.GetSubshader(bestSub);
+                        int bestCount = activeSub != null ? activeSub.PassCount : 0;
+                        if (bestCount <= 1 && shaderData.SubshaderCount > 1)
+                        {
+                            for (int si = 0; si < shaderData.SubshaderCount; si++)
+                            {
+                                ShaderData.Subshader candidate = shaderData.GetSubshader(si);
+                                int cCount = candidate != null ? candidate.PassCount : 0;
+                                if (cCount > bestCount)
+                                {
+                                    bestCount = cCount;
+                                    bestSub = si;
+                                }
+                            }
+                        }
+                        primarySubshader = shaderData.GetSubshader(bestSub);
+                        if (primarySubshader != null && primarySubshader.PassCount > 0)
+                        {
+                            targetSubshaderIdx = (uint)bestSub;
+                            shaderPassCount = primarySubshader.PassCount;
+                        }
+                    }
+
                     for (int pIdx = 0; pIdx < shaderPassCount; pIdx++)
                     {
-                        string passName = mat.GetPassName(pIdx);
-                        if (AsyncPsoWarmupOrchestrator.IsEditorOnlyShaderPass(passName))
-                            continue;
+                        string passName;
+                        string lightModeName;
+                        if (primarySubshader != null)
+                        {
+                            ShaderData.Pass sdPass = primarySubshader.GetPass(pIdx);
+                            if (sdPass == null || sdPass.IsGrabPass)
+                                continue;
+                            passName = sdPass.Name ?? string.Empty;
+                            ShaderTagId sdLm = sdPass.FindTagValue(lightModeTag);
+                            lightModeName = !string.IsNullOrEmpty(sdLm.name) ? sdLm.name : passName;
+                        }
+                        else
+                        {
+                            passName = mat.GetPassName(pIdx);
+                            ShaderTagId lmVal = mat.shader.FindPassTagValue(pIdx, lightModeTag);
+                            lightModeName = !string.IsNullOrEmpty(lmVal.name) ? lmVal.name : passName;
+                        }
 
-                        ShaderTagId lmVal = mat.shader.FindPassTagValue(pIdx, lightModeTag);
-                        string lightModeName = !string.IsNullOrEmpty(lmVal.name) ? lmVal.name : passName;
+                        if (AsyncPsoWarmupOrchestrator.IsEditorOnlyShaderPass(passName) ||
+                            AsyncPsoWarmupOrchestrator.IsEditorOnlyShaderPass(lightModeName))
+                            continue;
 
                         PassType mappedPassType = MapLightModeToPassType(lightModeName);
                         var record = new HarvestedVariantRecord
@@ -413,7 +462,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                         }
 
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
-                        var passIdentifier = new PassIdentifier(0u, (uint)pIdx);
+                        var passIdentifier = new PassIdentifier(targetSubshaderIdx, (uint)pIdx);
                         if (globalKwStructs.Length > 0)
                             manifest.graphicsStateCollection.AddVariant(mat, passIdentifier, globalKwStructs);
                         else

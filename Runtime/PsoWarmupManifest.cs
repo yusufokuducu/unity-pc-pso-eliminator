@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Rendering;
+#if UNITY_6000_0_OR_NEWER && !UNITY_6000_5_OR_NEWER
+using GraphicsStateCollection = UnityEngine.Experimental.Rendering.GraphicsStateCollection;
+#endif
 
 namespace YusufOkuducu.PcPsoEliminator
 {
@@ -72,6 +75,7 @@ namespace YusufOkuducu.PcPsoEliminator
         public ShaderVariantCollection variantCollection;
 #if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
         public GraphicsStateCollection graphicsStateCollection;
+        public GraphicsStateCollection importedCacheMissCollection;
 #endif
         public string graphicsStateFilePath;
         public List<Material> hardwareDrawWarmupMaterials = new List<Material>();
