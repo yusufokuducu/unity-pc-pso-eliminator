@@ -195,6 +195,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     report.cacheMissesMerged = merged;
                     report.appliedFixes.Add(
                         $"Merged {merged} runtime GraphicsStateCollection PSO cache-miss state(s) into the warmup collection.");
+                    SceneShaderVariantHarvester.PersistGraphicsStateCollectionAsset(manifest);
                 }
             }
 #endif
@@ -514,7 +515,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 PsoWarmupManifest loaded = AssetDatabase.LoadAssetAtPath<PsoWarmupManifest>(path);
                 if (loaded != null) return loaded;
             }
-            return ScriptableObject.CreateInstance<PsoWarmupManifest>();
+            return null;
         }
 
         public static string SerializeAutoFixReportJson(PsoManifestAutoFixReport r)

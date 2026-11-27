@@ -42,7 +42,7 @@ namespace UnityEngine
     {
         public string name { get; set; } = string.Empty;
         public HideFlags hideFlags { get; set; }
-        public static void DestroyImmediate(Object obj) { }
+        public static void DestroyImmediate(Object obj, bool allowDestroyingAssets = false) { }
         public static T FindFirstObjectByType<T>() where T : Object => null;
         public static T FindAnyObjectByType<T>() where T : Object => null;
     }
@@ -726,9 +726,12 @@ namespace UnityEditor
         public static void EndScrollView() { }
     }
 
+    public enum ImportAssetOptions { Default = 0, ForceUpdate = 1 }
+
     public static class EditorUtility
     {
         public static void SetDirty(UnityEngine.Object target) { }
+        public static bool IsPersistent(UnityEngine.Object target) => false;
         public static string SaveFilePanel(string title, string directory, string defaultName, string extension) => string.Empty;
         public static void RevealInFinder(string path) { }
     }
@@ -753,6 +756,8 @@ namespace UnityEditor
         public static T LoadAssetAtPath<T>(string assetPath) where T : UnityEngine.Object => null;
         public static string GetAssetPath(UnityEngine.Object assetObject) => string.Empty;
         public static void CreateAsset(UnityEngine.Object asset, string path) { }
+        public static void ImportAsset(string path, ImportAssetOptions options = ImportAssetOptions.Default) { }
+        public static bool DeleteAsset(string path) => true;
         public static void SaveAssets() { }
     }
 }

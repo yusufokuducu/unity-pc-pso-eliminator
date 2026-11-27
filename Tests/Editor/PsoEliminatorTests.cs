@@ -632,5 +632,67 @@ Shader ""Custom/PsoTestMultiPassLit""
                 UnityEngine.Object.DestroyImmediate(manifest);
             }
         }
+
+        [Test]
+        public void Harvester_PersistsGraphicsStateCollectionToGraphicsStateFileAcrossReload()
+        {
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            Shader testShader = ShaderUtil.CreateShaderAsset(MultiPassUrpTestShaderSource, false);
+            var mat = new Material(testShader) { name = "PersistTestMat" };
+            string tempDir = "Assets/_PsoEliminatorTempPersistTest";
+            string manifestPath = tempDir + "/PersistTestManifest.asset";
+            string svcPath = tempDir + "/PersistTestVariants.shadervariants";
+            string gscPath = tempDir + "/PersistTestManifest.graphicsstate";
+            PsoWarmupManifest manifest = null;
+
+            try
+            {
+#if !YUSUF_DOTNET_TESTS
+                string absDir = System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), tempDir);
+                if (!System.IO.Directory.Exists(absDir))
+                    System.IO.Directory.CreateDirectory(absDir);
+                AssetDatabase.ImportAsset(tempDir, ImportAssetOptions.ForceUpdate);
+#endif
+                manifest = SceneShaderVariantHarvester.BuildManifestFromMaterials(
+                    new[] { mat },
+                    manifestAssetPath: manifestPath,
+                    svcAssetPath: svcPath,
+                    activeGlobalKeywords: new[] { "_MAIN_LIGHT_SHADOWS_CASCADE" },
+                    scopeSummary: "PersistReloadTest");
+
+                Assert.IsNotNull(manifest.graphicsStateCollection);
+                Assert.AreEqual(gscPath, manifest.graphicsStateFilePath);
+                Assert.Greater(manifest.graphicsStateCollection.variantCount, 0);
+
+#if !YUSUF_DOTNET_TESTS
+                string absGsc = System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), gscPath);
+                Assert.IsTrue(System.IO.File.Exists(absGsc), "Expected .graphicsstate file on disk.");
+                Assert.IsTrue(EditorUtility.IsPersistent(manifest.graphicsStateCollection), "Manifest must reference persistent imported .graphicsstate asset.");
+
+                int expectedVariants = manifest.graphicsStateCollection.variantCount;
+                Resources.UnloadAsset(manifest);
+                PsoWarmupManifest reloaded = AssetDatabase.LoadAssetAtPath<PsoWarmupManifest>(manifestPath);
+                Assert.IsNotNull(reloaded);
+                Assert.IsNotNull(reloaded.graphicsStateCollection, "graphicsStateCollection must survive asset reload instead of serializing as {fileID: 0}.");
+                Assert.AreEqual(expectedVariants, reloaded.graphicsStateCollection.variantCount);
+#endif
+            }
+            finally
+            {
+#if !YUSUF_DOTNET_TESTS
+                AssetDatabase.DeleteAsset(tempDir);
+#else
+                if (manifest != null)
+                {
+                    if (manifest.graphicsStateCollection != null) UnityEngine.Object.DestroyImmediate(manifest.graphicsStateCollection);
+                    if (manifest.variantCollection != null) UnityEngine.Object.DestroyImmediate(manifest.variantCollection);
+                    UnityEngine.Object.DestroyImmediate(manifest);
+                }
+#endif
+                UnityEngine.Object.DestroyImmediate(mat);
+                UnityEngine.Object.DestroyImmediate(testShader);
+            }
+#endif
+        }
     }
 }

@@ -506,12 +506,79 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             manifest.uniqueMaterialCount = manifest.hardwareDrawWarmupMaterials.Count;
             manifest.lastHarvestTimestampUtc = DateTime.UtcNow.ToString("O");
 
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            PersistGraphicsStateCollectionAsset(manifest, manifestAssetPath);
+#endif
+
             EditorUtility.SetDirty(svc);
             EditorUtility.SetDirty(manifest);
             AssetDatabase.SaveAssets();
 
             return manifest;
         }
+
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+        /// <summary>
+        /// Persists an in-memory or modified Unity 6 GraphicsStateCollection to a project-relative `.graphicsstate`
+        /// file, imports it via AssetDatabase, and re-binds the persistent asset reference on the manifest so it
+        /// survives domain reloads and player builds instead of serializing as `{fileID: 0}`.
+        /// </summary>
+        public static bool PersistGraphicsStateCollectionAsset(
+            PsoWarmupManifest manifest,
+            string preferredManifestAssetPath = null)
+        {
+            if (manifest == null || manifest.graphicsStateCollection == null)
+                return false;
+
+            string gscAssetPath = AssetDatabase.GetAssetPath(manifest.graphicsStateCollection);
+            if (string.IsNullOrEmpty(gscAssetPath) || !gscAssetPath.EndsWith(".graphicsstate", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(manifest.graphicsStateFilePath) &&
+                    manifest.graphicsStateFilePath.EndsWith(".graphicsstate", StringComparison.OrdinalIgnoreCase))
+                {
+                    gscAssetPath = manifest.graphicsStateFilePath.Replace('\\', '/');
+                }
+                else
+                {
+                    string baseManifestPath = !string.IsNullOrEmpty(preferredManifestAssetPath)
+                        ? preferredManifestAssetPath
+                        : AssetDatabase.GetAssetPath(manifest);
+
+                    if (string.IsNullOrEmpty(baseManifestPath))
+                        return false;
+
+                    gscAssetPath = Path.ChangeExtension(baseManifestPath, ".graphicsstate").Replace('\\', '/');
+                }
+            }
+
+            string fullDiskPath = Path.IsPathRooted(gscAssetPath)
+                ? gscAssetPath
+                : Path.Combine(Directory.GetCurrentDirectory(), gscAssetPath);
+
+#if !YUSUF_DOTNET_TESTS
+            string dir = Path.GetDirectoryName(fullDiskPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+#endif
+
+            GraphicsStateCollection current = manifest.graphicsStateCollection;
+            if (!current.SaveToFile(fullDiskPath))
+                return false;
+
+            manifest.graphicsStateFilePath = gscAssetPath;
+            AssetDatabase.ImportAsset(gscAssetPath, ImportAssetOptions.ForceUpdate);
+
+            GraphicsStateCollection imported = AssetDatabase.LoadAssetAtPath<GraphicsStateCollection>(gscAssetPath);
+            if (imported != null && !ReferenceEquals(imported, current))
+            {
+                manifest.graphicsStateCollection = imported;
+                if (!EditorUtility.IsPersistent(current))
+                    UnityEngine.Object.DestroyImmediate(current, false);
+            }
+
+            return true;
+        }
+#endif
 
         public static PassType MapLightModeToPassType(string lightMode)
         {

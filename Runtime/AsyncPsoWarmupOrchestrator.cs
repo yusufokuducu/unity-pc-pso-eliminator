@@ -128,6 +128,12 @@ namespace YusufOkuducu.PcPsoEliminator
             _cacheMissTraceRequested = false;
         }
 
+        public void CancelWarmup()
+        {
+            _isWarmingUp = false;
+            ReleaseOffscreenResources();
+        }
+
         public void ResetHitchDetector()
         {
             _detectedHitches.Clear();
@@ -527,6 +533,9 @@ namespace YusufOkuducu.PcPsoEliminator
 
         private void OnDestroy()
         {
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            _activeWarmupJob.Complete();
+#endif
 #if UNITY_6000_5_OR_NEWER || YUSUF_DOTNET_TESTS
             if (manifest != null && manifest.graphicsStateCollection != null &&
                 manifest.graphicsStateCollection.isTracingCacheMisses &&
