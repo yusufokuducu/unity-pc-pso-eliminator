@@ -1,8 +1,8 @@
 {
   "name": "com.yusufokuducu.pc-pso-eliminator",
-  "version": "1.2.0",
-  "displayName": "PC DX12/Vulkan PSO Stutter Eliminator & Async Shader Warmup",
-  "description": "Eliminates DirectX 12 and Vulkan Pipeline State Object (PSO) compilation micro-stutters on PC via scene/prefab variant harvesting, frame-budgeted progressive warmup, offscreen command-buffer PSO draw binding, UI Toolkit PassType heatmap, and MCP / AI Agent manifest optimizer.",
+  "version": "2.0.0",
+  "displayName": "PC DX12/Vulkan PSO Stutter Eliminator & GraphicsStateCollection Prewarmer",
+  "description": "Eliminates DirectX 12 and Vulkan Pipeline State Object (PSO) compilation micro-stutters on PC via Unity 6 GraphicsStateCollection live tracing & cache-miss attribution, Build-Scene dependency + URP 17/HDRP global keyword harvesting, full SRP pass (DepthNormals & MotionVectors) GPU-synced progressive warmup, virtualized UI Toolkit Painter2D dashboard, and dual-channel Live MCP Server.",
   "unity": "2022.3",
   "unityRelease": "0f1",
   "documentationUrl": "https://github.com/yusufokuducu/unity-pc-pso-eliminator#readme",
@@ -13,6 +13,7 @@
     "dx12",
     "vulkan",
     "pso",
+    "graphics-state-collection",
     "shader-warmup",
     "stutter",
     "urp",
@@ -20,6 +21,13 @@
     "mcp",
     "ui-toolkit",
     "performance"
+  ],
+  "samples": [
+    {
+      "displayName": "PC DX12/Vulkan PSO Boot Warmup Demo",
+      "description": "Demonstrates progressive frame-budgeted GraphicsStateCollection + full SRP pass PSO warmup and runtime cache-miss hitch attribution.",
+      "path": "Samples~/PsoWarmupDemo"
+    }
   ],
   "author": {
     "name": "Yusuf Okuducu",

@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -15,14 +14,17 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
         public int totalVariants;
         public int uniqueShaderCount;
         public int uniqueMaterialCount;
+        public int graphicsStateCount;
         public int srpPassCount;
         public int shadowCasterPassCount;
         public int depthOnlyPassCount;
+        public int motionVectorsPassCount;
         public int forwardPassCount;
         public int metaPassCount;
         public float srpPassRatio;
         public float shadowCasterPassRatio;
         public float depthOnlyPassRatio;
+        public float motionVectorsPassRatio;
         public float forwardPassRatio;
         public float metaPassRatio;
         public int offscreenTargetCombinationCount;
@@ -36,6 +38,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
         public int duplicateVariantsRemoved;
         public int invalidMaterialsRemoved;
         public int msaaEntriesNormalized;
+        public int cacheMissesMerged;
         public int totalVariantsAfter;
         public string fingerprintBefore;
         public string fingerprintAfter;
@@ -43,15 +46,16 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
     }
 
     /// <summary>
-    /// Model Context Protocol (MCP) & AI Agent JSON-RPC 2.0 Bridge for PC DX12/Vulkan PSO Stutter Eliminator.
-    /// Allows AI coding assistants (Cursor, Claude, Antigravity, Unity MCP servers) and CI pipelines
-    /// to inspect PSO warmup manifests, driver fingerprints, runtime compilation hitches, and invoke automated manifest optimization.
+    /// Model Context Protocol (MCP) & AI Agent JSON-RPC 2.0 Bridge for PC DX12/Vulkan PSO Stutter Eliminator (v2.0).
+    /// Supports Unity 6 GraphicsStateCollection cache-miss attribution, Build-Scene global keyword harvesting,
+    /// and full MCP lifecycle ("initialize", "notifications/*", "ping", "resources/list", "resources/read", "tools/*").
     /// </summary>
     public static class PsoEliminatorMcpBridge
     {
         public const string ServerName = "unity-pc-pso-eliminator";
-        public const string PackageVersion = "1.2.0";
+        public const string PackageVersion = "2.0.0";
         public const string McpProtocolVersion = "2024-11-05";
+        public const string LatestReportResourceUri = "mcp://unity-pc-pso-eliminator/latest-report";
 
         public static PsoManifestHeatmapSummary ComputeManifestHeatmap(PsoWarmupManifest manifest)
         {
@@ -67,6 +71,11 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 SystemInfo.graphicsDeviceVersion,
                 SystemInfo.graphicsDeviceType.ToString());
 
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            if (manifest.graphicsStateCollection != null)
+                h.graphicsStateCount = manifest.graphicsStateCollection.totalGraphicsStateCount;
+#endif
+
             var shaderSet = new HashSet<string>(StringComparer.Ordinal);
             if (manifest.harvestedRecords != null)
             {
@@ -79,16 +88,31 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     h.totalVariants++;
                     shaderSet.Add(rec.shaderName.Trim());
 
+                    string lm = rec.lightModePassName ?? string.Empty;
+                    if (lm.StartsWith("DepthOnly", StringComparison.OrdinalIgnoreCase) ||
+                        lm.StartsWith("DepthNormals", StringComparison.OrdinalIgnoreCase) ||
+                        lm.StartsWith("DepthForwardOnly", StringComparison.OrdinalIgnoreCase))
+                    {
+                        h.depthOnlyPassCount++;
+                        continue;
+                    }
+
+                    if (rec.passType == PassType.MotionVectors ||
+                        string.Equals(lm, "MotionVectors", StringComparison.OrdinalIgnoreCase))
+                    {
+                        h.motionVectorsPassCount++;
+                        continue;
+                    }
+
                     switch (rec.passType)
                     {
                         case PassType.ScriptableRenderPipeline:
+                        case PassType.ScriptableRenderPipelineDefaultUnlit:
+                        case PassType.Deferred:
                             h.srpPassCount++;
                             break;
                         case PassType.ShadowCaster:
                             h.shadowCasterPassCount++;
-                            break;
-                        case PassType.DepthOnly:
-                            h.depthOnlyPassCount++;
                             break;
                         case PassType.ForwardBase:
                         case PassType.ForwardAdd:
@@ -97,6 +121,9 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                             break;
                         case PassType.Meta:
                             h.metaPassCount++;
+                            break;
+                        default:
+                            h.srpPassCount++;
                             break;
                     }
                 }
@@ -120,6 +147,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 h.srpPassRatio = (float)h.srpPassCount / h.totalVariants;
                 h.shadowCasterPassRatio = (float)h.shadowCasterPassCount / h.totalVariants;
                 h.depthOnlyPassRatio = (float)h.depthOnlyPassCount / h.totalVariants;
+                h.motionVectorsPassRatio = (float)h.motionVectorsPassCount / h.totalVariants;
                 h.forwardPassRatio = (float)h.forwardPassCount / h.totalVariants;
                 h.metaPassRatio = (float)h.metaPassCount / h.totalVariants;
             }
@@ -127,25 +155,33 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             return h;
         }
 
-        /// <summary>
-        /// Automatically deduplicates, normalizes, and optimizes a PsoWarmupManifest:
-        /// 1. Removes duplicate or empty variant records and canonically sorts keywords.
-        /// 2. Removes null, missing-shader, or unsupported materials from hardwareDrawWarmupMaterials.
-        /// 3. Sanitizes and deduplicates MSAA sample counts to valid hardware powers of two (1, 2, 4, 8).
-        /// 4. Deduplicates RenderTarget format profiles and ensures SDR + HDR defaults if empty.
-        /// </summary>
         public static PsoManifestAutoFixReport AutoFixAndOptimizeManifest(PsoWarmupManifest manifest)
         {
             var report = new PsoManifestAutoFixReport();
             if (manifest == null)
                 return report;
 
+            Undo.RecordObject(manifest, "Auto-Fix PSO Warmup Manifest");
             report.fingerprintBefore = manifest.ComputeDriverAndManifestFingerprint(
                 SystemInfo.graphicsDeviceName,
                 SystemInfo.graphicsDeviceVersion,
                 SystemInfo.graphicsDeviceType.ToString());
 
-            // 1. Deduplicate and canonically sort variant records
+            // 1. Merge any runtime Unity 6 GraphicsStateCollection cache misses first
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            if (manifest.graphicsStateCollection != null)
+            {
+                int merged = GraphicsStatePsoTracer.MergeCacheMissesIntoCollection(manifest.graphicsStateCollection);
+                if (merged > 0)
+                {
+                    report.cacheMissesMerged = merged;
+                    report.appliedFixes.Add(
+                        $"Merged {merged} runtime GraphicsStateCollection PSO cache-miss state(s) into the warmup collection.");
+                }
+            }
+#endif
+
+            // 2. Deduplicate and canonically sort variant records
             int removedVariants = manifest.DeduplicateAndSortRecords();
             if (removedVariants > 0)
             {
@@ -154,7 +190,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     $"Removed {removedVariants} duplicate/empty PSO variant record(s) and canonically sorted shader keywords.");
             }
 
-            // 2. Clean up hardwareDrawWarmupMaterials
+            // 3. Clean up hardwareDrawWarmupMaterials
             if (manifest.hardwareDrawWarmupMaterials != null)
             {
                 int beforeMatCount = manifest.hardwareDrawWarmupMaterials.Count;
@@ -180,7 +216,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 }
             }
 
-            // 3. Sanitize and deduplicate MSAA sample counts
+            // 4. Sanitize and deduplicate MSAA sample counts
             if (manifest.msaaSampleCounts == null || manifest.msaaSampleCounts.Count == 0)
             {
                 manifest.msaaSampleCounts = new List<int> { 1 };
@@ -215,7 +251,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 }
             }
 
-            // 4. Deduplicate RenderTarget format profiles
+            // 5. Deduplicate RenderTarget format profiles
             if (manifest.renderTargetProfiles == null || manifest.renderTargetProfiles.Count == 0)
             {
                 manifest.renderTargetProfiles = new List<PsoRenderTargetProfile>
@@ -242,7 +278,6 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 }
             }
 
-            // 5. Recompute unique counts
             var uniqueShaderNames = new HashSet<string>(StringComparer.Ordinal);
             if (manifest.harvestedRecords != null)
             {
@@ -293,6 +328,8 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     AppendJsonProp(sb, "frameTimeMs", h.frameTimeMs, true);
                     AppendJsonProp(sb, "rollingAverageMs", h.rollingAverageMs, true);
                     AppendJsonProp(sb, "spikeRatio", h.spikeRatio, true);
+                    AppendJsonProp(sb, "attributedCacheMissStates", h.attributedCacheMissStates, true);
+                    AppendJsonProp(sb, "attributedShaderSummary", h.attributedShaderSummary, true);
                     AppendJsonProp(sb, "graphicsDeviceType", h.graphicsDeviceType, false);
                     sb.Append('}');
                 }
@@ -301,10 +338,6 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Processes a JSON-RPC 2.0 request according to the Model Context Protocol (MCP) specification.
-        /// Supported methods: "initialize", "tools/list", "tools/call".
-        /// </summary>
         public static string HandleJsonRpcRequest(string jsonRpcRequest, PsoWarmupManifest overrideManifest = null)
         {
             if (string.IsNullOrWhiteSpace(jsonRpcRequest))
@@ -314,19 +347,42 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             if (!trimmed.StartsWith("{", StringComparison.Ordinal) || !trimmed.EndsWith("}", StringComparison.Ordinal))
                 return BuildJsonRpcError("null", -32700, "Parse error: Malformed JSON object.");
 
-            string idRaw = ExtractJsonRpcIdRaw(trimmed);
+            bool hasId = TryGetDirectJsonPropertyValue(trimmed, "id", out string rawIdVal) && !string.IsNullOrEmpty(rawIdVal);
+            string idRaw = hasId ? rawIdVal : "null";
             string method = ExtractJsonStringField(trimmed, "method");
 
             if (string.IsNullOrEmpty(method))
                 return BuildJsonRpcError(idRaw, -32600, "Invalid Request: Missing 'method' field.");
 
+            if (!hasId || method.StartsWith("notifications/", StringComparison.Ordinal))
+                return string.Empty;
+
+            if (string.Equals(method, "ping", StringComparison.Ordinal))
+                return BuildJsonRpcResult(idRaw, "{}");
+
             if (string.Equals(method, "initialize", StringComparison.Ordinal))
             {
                 var res = new StringBuilder();
                 res.Append("{\"protocolVersion\":\"").Append(McpProtocolVersion).Append("\",");
-                res.Append("\"capabilities\":{\"tools\":{\"listChanged\":false}},");
+                res.Append("\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},");
                 res.Append("\"serverInfo\":{\"name\":\"").Append(ServerName).Append("\",\"version\":\"").Append(PackageVersion).Append("\"}}");
                 return BuildJsonRpcResult(idRaw, res.ToString());
+            }
+
+            if (string.Equals(method, "resources/list", StringComparison.Ordinal))
+            {
+                string resList = "{\"resources\":[{\"uri\":\"" + LatestReportResourceUri +
+                                 "\",\"name\":\"Latest PC DX12/Vulkan PSO Manifest\",\"mimeType\":\"application/json\"}]}";
+                return BuildJsonRpcResult(idRaw, resList);
+            }
+
+            if (string.Equals(method, "resources/read", StringComparison.Ordinal))
+            {
+                PsoWarmupManifest manifest = overrideManifest ?? FindOrLoadActiveManifest();
+                string reportJson = ExportManifestMcpReportToJson(manifest);
+                string resRead = "{\"contents\":[{\"uri\":\"" + LatestReportResourceUri +
+                                 "\",\"mimeType\":\"application/json\",\"text\":\"" + EscapeJson(reportJson) + "\"}]}";
+                return BuildJsonRpcResult(idRaw, resRead);
             }
 
             if (string.Equals(method, "tools/list", StringComparison.Ordinal))
@@ -348,6 +404,13 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     return BuildJsonRpcToolCallResult(idRaw, payload);
                 }
 
+                if (string.Equals(toolName, "pso_eliminator.harvest_build_scenes", StringComparison.Ordinal))
+                {
+                    PsoWarmupManifest manifest = SceneShaderVariantHarvester.HarvestBuildScenesToManifest();
+                    string payload = ExportManifestMcpReportToJson(manifest);
+                    return BuildJsonRpcToolCallResult(idRaw, payload);
+                }
+
                 if (string.Equals(toolName, "pso_eliminator.harvest_project_materials", StringComparison.Ordinal))
                 {
                     PsoWarmupManifest manifest = SceneShaderVariantHarvester.HarvestProjectMaterialsToManifest();
@@ -365,17 +428,61 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
 
                 if (string.Equals(toolName, "pso_eliminator.analyze_runtime_hitches", StringComparison.Ordinal))
                 {
-                    var activeOrch = UnityEngine.Object.FindFirstObjectByType<AsyncPsoWarmupOrchestrator>();
+                    var activeOrch = UnityEngine.Object.FindAnyObjectByType<AsyncPsoWarmupOrchestrator>();
                     IReadOnlyList<PsoHitchEvent> hitches = activeOrch != null ? activeOrch.DetectedHitches : Array.Empty<PsoHitchEvent>();
                     PsoWarmupManifest manifest = overrideManifest ?? FindOrLoadActiveManifest();
                     string payload = ExportManifestMcpReportToJson(manifest, hitches);
                     return BuildJsonRpcToolCallResult(idRaw, payload);
                 }
 
+                if (string.Equals(toolName, "pso_eliminator.inspect_cache_misses", StringComparison.Ordinal))
+                {
+                    PsoWarmupManifest manifest = overrideManifest ?? FindOrLoadActiveManifest();
+                    return BuildJsonRpcToolCallResult(idRaw, SerializeCacheMissesJson(manifest));
+                }
+
+                if (string.Equals(toolName, "pso_eliminator.inspect_pipeline_keywords", StringComparison.Ordinal))
+                {
+                    List<string> kws = SceneShaderVariantHarvester.ExtractActivePipelineGlobalKeywords();
+                    var sb = new StringBuilder(256);
+                    sb.Append("{\"globalKeywords\":[");
+                    for (int i = 0; i < kws.Count; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        sb.Append('"').Append(EscapeJson(kws[i])).Append('"');
+                    }
+                    sb.Append("]}");
+                    return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
+                }
+
                 return BuildJsonRpcError(idRaw, -32602, $"Unknown tool '{EscapeJson(toolName)}'.");
             }
 
             return BuildJsonRpcError(idRaw, -32601, $"Method not found: '{EscapeJson(method)}'.");
+        }
+
+        private static string SerializeCacheMissesJson(PsoWarmupManifest manifest)
+        {
+            var sb = new StringBuilder(512);
+            sb.Append("{\"cacheMisses\":[");
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            if (manifest != null && manifest.graphicsStateCollection != null)
+            {
+                List<PsoCacheMissRecord> misses = GraphicsStatePsoTracer.InspectCacheMisses(manifest.graphicsStateCollection);
+                for (int i = 0; i < misses.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    PsoCacheMissRecord m = misses[i];
+                    sb.Append('{');
+                    AppendJsonProp(sb, "shaderName", m.shaderName, true);
+                    AppendJsonProp(sb, "passIndex", (int)m.passIndex, true);
+                    AppendJsonProp(sb, "missedGraphicsStateCount", m.missedGraphicsStateCount, false);
+                    sb.Append('}');
+                }
+            }
+#endif
+            sb.Append("]}");
+            return sb.ToString();
         }
 
         private static PsoWarmupManifest FindOrLoadActiveManifest()
@@ -398,6 +505,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             AppendJsonProp(sb, "duplicateVariantsRemoved", r.duplicateVariantsRemoved, true);
             AppendJsonProp(sb, "invalidMaterialsRemoved", r.invalidMaterialsRemoved, true);
             AppendJsonProp(sb, "msaaEntriesNormalized", r.msaaEntriesNormalized, true);
+            AppendJsonProp(sb, "cacheMissesMerged", r.cacheMissesMerged, true);
             AppendJsonProp(sb, "totalVariantsAfter", r.totalVariantsAfter, true);
             AppendJsonProp(sb, "fingerprintBefore", r.fingerprintBefore, true);
             AppendJsonProp(sb, "fingerprintAfter", r.fingerprintAfter, true);
@@ -417,10 +525,13 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
         private static string BuildToolsListJson()
         {
             return "{\"tools\":[" +
-                "{\"name\":\"pso_eliminator.inspect_manifest\",\"description\":\"Inspects the active PsoWarmupManifest and returns 64-bit FNV-1a driver fingerprint, PassType variant distribution heatmap, and harvested DX12/Vulkan PSO records.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
-                "{\"name\":\"pso_eliminator.harvest_project_materials\",\"description\":\"Crawls project materials to harvest and deduplicate active Shader + PassType + Keyword combinations into PsoWarmupManifest.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
-                "{\"name\":\"pso_eliminator.autofix_manifest\",\"description\":\"Automatically deduplicates variant records, canonically sorts keywords, removes invalid materials, and sanitizes MSAA/RenderTarget profiles on the PSO manifest.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
-                "{\"name\":\"pso_eliminator.analyze_runtime_hitches\",\"description\":\"Returns detected runtime DX12/Vulkan PSO compilation hitch spikes from AsyncPsoWarmupOrchestrator.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" +
+                "{\"name\":\"pso_eliminator.inspect_manifest\",\"description\":\"Inspects the active PsoWarmupManifest and returns 64-bit FNV-1a driver fingerprint, GraphicsStateCollection counts, PassType/LightMode heatmap, and harvested DX12/Vulkan PSO records.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"pso_eliminator.harvest_build_scenes\",\"description\":\"Crawls enabled EditorBuildSettings.scenes dependencies + active URP 17 / HDRP global keyword matrix into PsoWarmupManifest & GraphicsStateCollection without unused asset bloat.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"pso_eliminator.harvest_project_materials\",\"description\":\"Crawls all project materials across all SRP LightMode passes (including DepthNormals & MotionVectors) into PsoWarmupManifest.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"pso_eliminator.autofix_manifest\",\"description\":\"Merges runtime GraphicsStateCollection cache misses, deduplicates variant records, removes invalid materials, and sanitizes MSAA/RenderTarget profiles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"pso_eliminator.analyze_runtime_hitches\",\"description\":\"Returns detected runtime DX12/Vulkan PSO compilation hitch spikes and attributed cache-miss states from AsyncPsoWarmupOrchestrator.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"pso_eliminator.inspect_cache_misses\",\"description\":\"Reads Unity 6 GraphicsStateCollection.cacheMissCollection to pinpoint exact un-warmed shaders/passes causing runtime hitches.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"pso_eliminator.inspect_pipeline_keywords\",\"description\":\"Extracts the active URP 17 / HDRP global shader keyword matrix used for PC PSO warmup.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" +
                 "]}";
         }
 
@@ -430,14 +541,17 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             AppendJsonProp(sb, "totalVariants", h.totalVariants, true);
             AppendJsonProp(sb, "uniqueShaderCount", h.uniqueShaderCount, true);
             AppendJsonProp(sb, "uniqueMaterialCount", h.uniqueMaterialCount, true);
+            AppendJsonProp(sb, "graphicsStateCount", h.graphicsStateCount, true);
             AppendJsonProp(sb, "srpPassCount", h.srpPassCount, true);
             AppendJsonProp(sb, "shadowCasterPassCount", h.shadowCasterPassCount, true);
             AppendJsonProp(sb, "depthOnlyPassCount", h.depthOnlyPassCount, true);
+            AppendJsonProp(sb, "motionVectorsPassCount", h.motionVectorsPassCount, true);
             AppendJsonProp(sb, "forwardPassCount", h.forwardPassCount, true);
             AppendJsonProp(sb, "metaPassCount", h.metaPassCount, true);
             AppendJsonProp(sb, "srpPassRatio", h.srpPassRatio, true);
             AppendJsonProp(sb, "shadowCasterPassRatio", h.shadowCasterPassRatio, true);
             AppendJsonProp(sb, "depthOnlyPassRatio", h.depthOnlyPassRatio, true);
+            AppendJsonProp(sb, "motionVectorsPassRatio", h.motionVectorsPassRatio, true);
             AppendJsonProp(sb, "forwardPassRatio", h.forwardPassRatio, true);
             AppendJsonProp(sb, "metaPassRatio", h.metaPassRatio, true);
             AppendJsonProp(sb, "offscreenTargetCombinationCount", h.offscreenTargetCombinationCount, true);
@@ -451,6 +565,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             if (m == null)
             {
                 AppendJsonProp(sb, "lastHarvestTimestampUtc", "N/A", true);
+                AppendJsonProp(sb, "harvestScopeSummary", "None", true);
                 AppendJsonProp(sb, "uniqueShaderCount", 0, true);
                 AppendJsonProp(sb, "uniqueMaterialCount", 0, true);
                 sb.Append("\"records\":[]}");
@@ -458,6 +573,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             }
 
             AppendJsonProp(sb, "lastHarvestTimestampUtc", m.lastHarvestTimestampUtc ?? "N/A", true);
+            AppendJsonProp(sb, "harvestScopeSummary", m.harvestScopeSummary ?? "BuildScenes", true);
             AppendJsonProp(sb, "uniqueShaderCount", m.uniqueShaderCount, true);
             AppendJsonProp(sb, "uniqueMaterialCount", m.uniqueMaterialCount, true);
             sb.Append("\"records\":[");
@@ -470,6 +586,8 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     sb.Append('{');
                     AppendJsonProp(sb, "shaderName", r.shaderName, true);
                     AppendJsonProp(sb, "passType", r.passType.ToString(), true);
+                    AppendJsonProp(sb, "lightModePassName", r.lightModePassName ?? string.Empty, true);
+                    AppendJsonProp(sb, "passIndex", r.passIndex, true);
                     AppendJsonProp(sb, "sourceAssetPath", r.sourceAssetPath ?? string.Empty, true);
                     sb.Append("\"keywords\":[");
                     if (r.keywords != null)
@@ -562,9 +680,7 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
         internal static string ExtractJsonRpcIdRaw(string json)
         {
             if (TryGetDirectJsonPropertyValue(json, "id", out string rawVal) && !string.IsNullOrEmpty(rawVal))
-            {
                 return rawVal;
-            }
             return "null";
         }
 

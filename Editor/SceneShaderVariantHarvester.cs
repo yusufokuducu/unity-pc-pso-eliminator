@@ -1,6 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
@@ -9,28 +11,37 @@ using UnityEngine.Rendering;
 namespace YusufOkuducu.PcPsoEliminator.Editor
 {
     /// <summary>
-    /// Crawls project materials, prefabs, and build scenes to construct a lean, accurate
-    /// ShaderVariantCollection and PsoWarmupManifest without unused variant bloat.
+    /// Crawls Build Scenes (EditorBuildSettings.scenes + recursive dependencies), active URP 17 / HDRP
+    /// global keyword matrices, and all SRP shader passes (including DepthOnly, DepthNormals, MotionVectors, GBuffer)
+    /// to construct lean, accurate ShaderVariantCollection + Unity 6 GraphicsStateCollection manifests.
     /// </summary>
     public static class SceneShaderVariantHarvester
     {
         private static readonly PassType[] CandidatePassTypes =
         {
             PassType.ScriptableRenderPipeline,
+            PassType.ScriptableRenderPipelineDefaultUnlit,
+            PassType.ShadowCaster,
+            PassType.MotionVectors,
+            PassType.Deferred,
             PassType.ForwardBase,
             PassType.ForwardAdd,
-            PassType.ShadowCaster,
-            PassType.DepthOnly,
             PassType.Meta
         };
 
         /// <summary>
         /// Batchmode / CI entrypoint:
-        /// unity -batchmode -quit -projectPath . -executeMethod YusufOkuducu.PcPsoEliminator.Editor.SceneShaderVariantHarvester.RunCiHarvest
+        /// unity -batchmode -quit -projectPath . -executeMethod YusufOkuducu.PcPsoEliminator.Editor.SceneShaderVariantHarvester.RunCiHarvest -failOnCritical
         /// </summary>
         public static void RunCiHarvest()
         {
-            PsoWarmupManifest manifest = HarvestProjectMaterialsToManifest();
+            string[] args = Environment.GetCommandLineArgs();
+            ParseCliOptions(args, out bool failOnCritical, out bool allProjectMaterials);
+
+            PsoWarmupManifest manifest = allProjectMaterials
+                ? HarvestProjectMaterialsToManifest()
+                : HarvestBuildScenesToManifest();
+
             string logDir = Path.Combine(Directory.GetCurrentDirectory(), "Logs");
             if (!Directory.Exists(logDir))
                 Directory.CreateDirectory(logDir);
@@ -40,18 +51,67 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             File.WriteAllText(mdPath, manifest.ExportManifestReportToMarkdown(), Encoding.UTF8);
             File.WriteAllText(jsonPath, PsoEliminatorMcpBridge.ExportManifestMcpReportToJson(manifest), Encoding.UTF8);
 
+            bool passedGate = EvaluateCiQualityGate(manifest, out string failureReason);
             Debug.Log(
                 $"[PcPsoEliminator CI] Harvested {manifest.harvestedRecords.Count} PSO variants across " +
-                $"{manifest.uniqueShaderCount} shaders and {manifest.uniqueMaterialCount} materials. Report saved to {mdPath}");
+                $"{manifest.uniqueShaderCount} shaders and {manifest.uniqueMaterialCount} materials ({manifest.harvestScopeSummary}). GatePassed={passedGate}. Report saved to {mdPath}");
+
+            if (failOnCritical && !passedGate)
+            {
+                Debug.LogError($"[PcPsoEliminator CI] Quality gate failed: {failureReason}");
+                if (Application.isBatchMode)
+                    EditorApplication.Exit(1);
+            }
         }
 
-        /// <summary>
-        /// MCP / AI Agent batchmode entrypoint outputting structured JSON PSO manifest & PassType heatmap diagnostics:
-        /// unity -batchmode -quit -projectPath . -executeMethod YusufOkuducu.PcPsoEliminator.Editor.SceneShaderVariantHarvester.RunMcpAuditJson
-        /// </summary>
+        public static bool EvaluateCiQualityGate(PsoWarmupManifest manifest, out string failureReason)
+        {
+            failureReason = string.Empty;
+            if (manifest == null)
+            {
+                failureReason = "Manifest is null.";
+                return false;
+            }
+
+            if (manifest.hardwareDrawWarmupMaterials != null)
+            {
+                for (int i = 0; i < manifest.hardwareDrawWarmupMaterials.Count; i++)
+                {
+                    Material m = manifest.hardwareDrawWarmupMaterials[i];
+                    if (m == null || m.shader == null || !m.shader.isSupported)
+                    {
+                        failureReason = "Manifest contains null or unsupported hardware warmup Material references.";
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        public static void ParseCliOptions(string[] args, out bool failOnCritical, out bool allProjectMaterials)
+        {
+            failOnCritical = false;
+            allProjectMaterials = false;
+            if (args == null) return;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-failOnCritical", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(args[i], "--fail-on-critical", StringComparison.OrdinalIgnoreCase))
+                {
+                    failOnCritical = true;
+                }
+                else if (string.Equals(args[i], "-allProjectMaterials", StringComparison.OrdinalIgnoreCase))
+                {
+                    allProjectMaterials = true;
+                }
+            }
+        }
+
         public static string RunMcpAuditJson()
         {
-            PsoWarmupManifest manifest = HarvestProjectMaterialsToManifest();
+            PsoWarmupManifest manifest = HarvestBuildScenesToManifest();
             string json = PsoEliminatorMcpBridge.ExportManifestMcpReportToJson(manifest);
 
             string logDir = Path.Combine(Directory.GetCurrentDirectory(), "Logs");
@@ -64,9 +124,66 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             return json;
         }
 
+        /// <summary>
+        /// Harvests ONLY Materials transitively referenced by enabled EditorBuildSettings.scenes
+        /// (preventing unused prototype/test materials in Assets/ from bloating player builds).
+        /// Falls back to full-project scan if no enabled build scenes are configured.
+        /// </summary>
+        public static PsoWarmupManifest HarvestBuildScenesToManifest(
+            string manifestAssetPath = "Assets/PsoWarmupManifest.asset",
+            string svcAssetPath = "Assets/HarvestedShaderVariants.shadervariants",
+            ScriptableObject overridePipelineAsset = null)
+        {
+            EditorBuildSettingsScene[] buildScenes = EditorBuildSettings.scenes;
+            var enabledScenePaths = new List<string>();
+            if (buildScenes != null)
+            {
+                for (int i = 0; i < buildScenes.Length; i++)
+                {
+                    if (buildScenes[i] != null && buildScenes[i].enabled && !string.IsNullOrEmpty(buildScenes[i].path))
+                        enabledScenePaths.Add(buildScenes[i].path);
+                }
+            }
+
+            if (enabledScenePaths.Count == 0)
+            {
+                return HarvestProjectMaterialsToManifest(manifestAssetPath, svcAssetPath, overridePipelineAsset);
+            }
+
+            string[] depPaths = AssetDatabase.GetDependencies(enabledScenePaths.ToArray(), true);
+            var materials = new List<Material>();
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (depPaths != null)
+            {
+                for (int i = 0; i < depPaths.Length; i++)
+                {
+                    string p = depPaths[i];
+                    if (string.IsNullOrEmpty(p) || !p.EndsWith(".mat", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!seenPaths.Add(p))
+                        continue;
+
+                    Material m = AssetDatabase.LoadAssetAtPath<Material>(p);
+                    if (m != null && m.shader != null)
+                        materials.Add(m);
+                }
+            }
+
+            List<string> globalKeywords = ExtractActivePipelineGlobalKeywords(overridePipelineAsset);
+            PsoWarmupManifest manifest = BuildManifestFromMaterials(
+                materials,
+                manifestAssetPath,
+                svcAssetPath,
+                globalKeywords,
+                $"BuildScenes({enabledScenePaths.Count})");
+            return manifest;
+        }
+
         public static PsoWarmupManifest HarvestProjectMaterialsToManifest(
             string manifestAssetPath = "Assets/PsoWarmupManifest.asset",
-            string svcAssetPath = "Assets/HarvestedShaderVariants.shadervariants")
+            string svcAssetPath = "Assets/HarvestedShaderVariants.shadervariants",
+            ScriptableObject overridePipelineAsset = null)
         {
             string[] matGuids = AssetDatabase.FindAssets("t:Material");
             var materials = new List<Material>(matGuids != null ? matGuids.Length : 0);
@@ -82,13 +199,112 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                 }
             }
 
-            return BuildManifestFromMaterials(materials, manifestAssetPath, svcAssetPath);
+            List<string> globalKeywords = ExtractActivePipelineGlobalKeywords(overridePipelineAsset);
+            return BuildManifestFromMaterials(materials, manifestAssetPath, svcAssetPath, globalKeywords, "AllProjectAssets");
+        }
+
+        /// <summary>
+        /// Inspects the active URP 17 (UniversalRenderPipelineAsset + UniversalRendererData) or HDRP (HDRenderPipelineAsset)
+        /// asset via reflection to derive the active global shader keyword matrix for PC PSO warmup.
+        /// </summary>
+        public static List<string> ExtractActivePipelineGlobalKeywords(ScriptableObject overridePipelineAsset = null)
+        {
+            var keywords = new List<string>();
+            var unique = new HashSet<string>(StringComparer.Ordinal);
+
+            void AddKw(string kw)
+            {
+                if (!string.IsNullOrEmpty(kw) && unique.Add(kw))
+                    keywords.Add(kw);
+            }
+
+            ScriptableObject pipeline = overridePipelineAsset != null
+                ? overridePipelineAsset
+                : GraphicsSettings.currentRenderPipeline;
+
+            if (pipeline != null)
+            {
+                Type t = pipeline.GetType();
+                string typeName = t.Name;
+                const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+                if (typeName.IndexOf("UniversalRenderPipelineAsset", StringComparison.Ordinal) >= 0)
+                {
+                    bool mainShadows = ReadBool(pipeline, t, flags, "supportsMainLightShadows", "m_MainLightShadowsSupported", true);
+                    int cascades = ReadInt(pipeline, t, flags, "mainLightShadowCascadesCount", "m_MainLightShadowCascadesCount", 4);
+                    if (mainShadows)
+                    {
+                        AddKw(cascades > 1 ? "_MAIN_LIGHT_SHADOWS_CASCADE" : "_MAIN_LIGHT_SHADOWS");
+                    }
+
+                    int addLightsMode = ReadInt(pipeline, t, flags, "additionalLightsRenderingMode", "m_AdditionalLightsRenderingMode", 1);
+                    if (addLightsMode == 1) // PerPixel
+                        AddKw("_ADDITIONAL_LIGHTS");
+
+                    bool addShadows = ReadBool(pipeline, t, flags, "supportsAdditionalLightShadows", "m_AdditionalLightShadowsSupported", false);
+                    if (addShadows)
+                        AddKw("_ADDITIONAL_LIGHT_SHADOWS");
+
+                    bool softShadows = ReadBool(pipeline, t, flags, "supportsSoftShadows", "m_SoftShadowsSupported", true);
+                    if (softShadows)
+                        AddKw("_SHADOWS_SOFT");
+
+                    int grdMode = ReadInt(pipeline, t, flags, "gpuResidentDrawerMode", "m_GPUResidentDrawerMode", 0);
+                    if (grdMode != 0)
+                        AddKw("DOTS_INSTANCING_ON");
+
+                    // Check UniversalRendererData renderingMode for Forward+ (2) / Deferred+ (3) cluster light loop
+                    FieldInfo rendererListField = t.GetField("m_RendererDataList", flags);
+                    if (rendererListField?.GetValue(pipeline) is IList rendererList)
+                    {
+                        for (int r = 0; r < rendererList.Count; r++)
+                        {
+                            object rd = rendererList[r];
+                            if (rd == null) continue;
+                            int renderingMode = ReadInt(rd, rd.GetType(), flags, "renderingMode", "m_RenderingMode", 0);
+                            if (renderingMode == 2 || renderingMode == 3) // ForwardPlus or DeferredPlus
+                            {
+                                AddKw("_CLUSTER_LIGHT_LOOP");
+                                AddKw("_FORWARD_PLUS");
+                            }
+                            if (renderingMode == 1 || renderingMode == 3)
+                            {
+                                AddKw("_GBUFFER_NORMALS_OCT");
+                            }
+                        }
+                    }
+                }
+                else if (typeName.IndexOf("HDRenderPipelineAsset", StringComparison.Ordinal) >= 0)
+                {
+                    // HDRP PC global pipeline keywords
+                    int hdrpGrd = ReadInt(pipeline, t, flags, "gpuResidentDrawerMode", "m_GPUResidentDrawerMode", 0);
+                    if (hdrpGrd != 0)
+                        AddKw("DOTS_INSTANCING_ON");
+                    AddKw("SHADOW_HIGH");
+                    AddKw("LIGHTLOOP_DISABLE_TILE_AND_CLUSTER");
+                }
+            }
+
+            if (RenderSettings.fog)
+            {
+                switch (RenderSettings.fogMode)
+                {
+                    case FogMode.Linear: AddKw("FOG_LINEAR"); break;
+                    case FogMode.Exponential: AddKw("FOG_EXP"); break;
+                    case FogMode.ExponentialSquared: AddKw("FOG_EXP2"); break;
+                }
+            }
+
+            keywords.Sort(StringComparer.Ordinal);
+            return keywords;
         }
 
         public static PsoWarmupManifest BuildManifestFromMaterials(
             IReadOnlyList<Material> materials,
             string manifestAssetPath,
-            string svcAssetPath)
+            string svcAssetPath,
+            IReadOnlyList<string> activeGlobalKeywords = null,
+            string scopeSummary = "AllProjectAssets")
         {
             var svc = !string.IsNullOrEmpty(svcAssetPath)
                 ? AssetDatabase.LoadAssetAtPath<ShaderVariantCollection>(svcAssetPath)
@@ -116,12 +332,41 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     AssetDatabase.CreateAsset(manifest, manifestAssetPath);
             }
 
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+            if (manifest.graphicsStateCollection == null)
+            {
+                manifest.graphicsStateCollection = new GraphicsStateCollection
+                {
+                    name = "HarvestedGraphicsStateCollection",
+                    graphicsDeviceType = SystemInfo.graphicsDeviceType,
+                    runtimePlatform = Application.platform
+                };
+            }
+            else
+            {
+                manifest.graphicsStateCollection.ClearVariants();
+            }
+#endif
+
             manifest.variantCollection = svc;
+            manifest.harvestScopeSummary = scopeSummary ?? "BuildScenes";
             manifest.hardwareDrawWarmupMaterials.Clear();
             manifest.harvestedRecords.Clear();
+            manifest.activePipelineGlobalKeywords.Clear();
+            if (activeGlobalKeywords != null)
+            {
+                for (int i = 0; i < activeGlobalKeywords.Count; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(activeGlobalKeywords[i]))
+                        manifest.activePipelineGlobalKeywords.Add(activeGlobalKeywords[i].Trim());
+                }
+            }
+
+            GlobalKeyword[] globalKwStructs = BuildGlobalKeywordArray(manifest.activePipelineGlobalKeywords);
 
             var uniqueShaders = new HashSet<Shader>();
             var seenVariantKeys = new HashSet<string>(StringComparer.Ordinal);
+            var lightModeTag = new ShaderTagId("LightMode");
 
             if (materials != null)
             {
@@ -137,31 +382,67 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
                     uniqueShaders.Add(mat.shader);
                     manifest.hardwareDrawWarmupMaterials.Add(mat);
 
-                    string[] rawKeywords = mat.shaderKeywords ?? Array.Empty<string>();
-                    var keywordsCopy = new string[rawKeywords.Length];
-                    Array.Copy(rawKeywords, keywordsCopy, rawKeywords.Length);
-                    Array.Sort(keywordsCopy, StringComparer.Ordinal);
+                    string[] combinedKeywords = CombineMaterialAndGlobalKeywords(mat.shader, mat.shaderKeywords, manifest.activePipelineGlobalKeywords);
+                    string matPath = AssetDatabase.GetAssetPath(mat);
 
-                    for (int p = 0; p < CandidatePassTypes.Length; p++)
+                    // 1. Inspect all concrete shader passes (including URP DepthOnly, DepthNormals, MotionVectors, HDRP GBuffer/DepthForwardOnly)
+                    int shaderPassCount = mat.passCount;
+                    for (int pIdx = 0; pIdx < shaderPassCount; pIdx++)
                     {
-                        PassType pt = CandidatePassTypes[p];
+                        string passName = mat.GetPassName(pIdx);
+                        if (AsyncPsoWarmupOrchestrator.IsEditorOnlyShaderPass(passName))
+                            continue;
+
+                        ShaderTagId lmVal = mat.shader.FindPassTagValue(pIdx, lightModeTag);
+                        string lightModeName = !string.IsNullOrEmpty(lmVal.name) ? lmVal.name : passName;
+
+                        PassType mappedPassType = MapLightModeToPassType(lightModeName);
                         var record = new HarvestedVariantRecord
                         {
                             shaderName = mat.shader.name,
-                            passType = pt,
-                            keywords = keywordsCopy,
-                            sourceAssetPath = AssetDatabase.GetAssetPath(mat)
+                            passType = mappedPassType,
+                            lightModePassName = lightModeName ?? string.Empty,
+                            passIndex = pIdx,
+                            keywords = combinedKeywords,
+                            sourceAssetPath = matPath
                         };
 
-                        string dedupKey = record.GetCanonicalKey();
-                        if (!seenVariantKeys.Add(dedupKey))
-                            continue;
+                        if (seenVariantKeys.Add(record.GetCanonicalKey()))
+                        {
+                            manifest.harvestedRecords.Add(record);
+                        }
 
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+                        var passIdentifier = new PassIdentifier(0u, (uint)pIdx);
+                        if (globalKwStructs.Length > 0)
+                            manifest.graphicsStateCollection.AddVariant(mat, passIdentifier, globalKwStructs);
+                        else
+                            manifest.graphicsStateCollection.AddVariant(mat, passIdentifier);
+#endif
+                    }
+
+                    // 2. Also populate legacy ShaderVariantCollection across valid Unity PassTypes
+                    for (int p = 0; p < CandidatePassTypes.Length; p++)
+                    {
+                        PassType pt = CandidatePassTypes[p];
                         try
                         {
-                            var variant = new ShaderVariantCollection.ShaderVariant(mat.shader, pt, keywordsCopy);
+                            var variant = new ShaderVariantCollection.ShaderVariant(mat.shader, pt, combinedKeywords);
                             svc.Add(variant);
-                            manifest.harvestedRecords.Add(record);
+
+                            var fallbackRec = new HarvestedVariantRecord
+                            {
+                                shaderName = mat.shader.name,
+                                passType = pt,
+                                lightModePassName = string.Empty,
+                                passIndex = 0,
+                                keywords = combinedKeywords,
+                                sourceAssetPath = matPath
+                            };
+                            if (seenVariantKeys.Add(fallbackRec.GetCanonicalKey()))
+                            {
+                                manifest.harvestedRecords.Add(fallbackRec);
+                            }
                         }
                         catch (ArgumentException)
                         {
@@ -181,6 +462,85 @@ namespace YusufOkuducu.PcPsoEliminator.Editor
             AssetDatabase.SaveAssets();
 
             return manifest;
+        }
+
+        public static PassType MapLightModeToPassType(string lightMode)
+        {
+            if (string.IsNullOrEmpty(lightMode))
+                return PassType.ScriptableRenderPipeline;
+
+            if (string.Equals(lightMode, "ShadowCaster", StringComparison.OrdinalIgnoreCase))
+                return PassType.ShadowCaster;
+            if (string.Equals(lightMode, "MotionVectors", StringComparison.OrdinalIgnoreCase))
+                return PassType.MotionVectors;
+            if (string.Equals(lightMode, "Meta", StringComparison.OrdinalIgnoreCase))
+                return PassType.Meta;
+            if (string.Equals(lightMode, "SRPDefaultUnlit", StringComparison.OrdinalIgnoreCase))
+                return PassType.ScriptableRenderPipelineDefaultUnlit;
+            if (string.Equals(lightMode, "ForwardBase", StringComparison.OrdinalIgnoreCase))
+                return PassType.ForwardBase;
+            if (string.Equals(lightMode, "ForwardAdd", StringComparison.OrdinalIgnoreCase))
+                return PassType.ForwardAdd;
+            if (string.Equals(lightMode, "Deferred", StringComparison.OrdinalIgnoreCase))
+                return PassType.Deferred;
+
+            return PassType.ScriptableRenderPipeline;
+        }
+
+        private static string[] CombineMaterialAndGlobalKeywords(
+            Shader shader,
+            string[] materialKeywords,
+            List<string> globalKeywords)
+        {
+            var combined = new List<string>();
+            if (materialKeywords != null)
+                combined.AddRange(materialKeywords);
+
+            if (globalKeywords != null && shader != null)
+            {
+                LocalKeywordSpace space = shader.keywordSpace;
+                for (int i = 0; i < globalKeywords.Count; i++)
+                {
+                    string gkw = globalKeywords[i];
+                    if (!string.IsNullOrEmpty(gkw) && space.FindKeyword(gkw).isValid)
+                        combined.Add(gkw);
+                }
+            }
+
+            return HarvestedVariantRecord.NormalizeKeywords(combined.ToArray());
+        }
+
+        private static GlobalKeyword[] BuildGlobalKeywordArray(List<string> names)
+        {
+            if (names == null || names.Count == 0)
+                return Array.Empty<GlobalKeyword>();
+
+            var arr = new GlobalKeyword[names.Count];
+            for (int i = 0; i < names.Count; i++)
+                arr[i] = GlobalKeyword.Create(names[i]);
+            return arr;
+        }
+
+        private static bool ReadBool(object obj, Type t, BindingFlags flags, string propName, string fieldName, bool fallback)
+        {
+            PropertyInfo p = t.GetProperty(propName, flags);
+            if (p != null && p.PropertyType == typeof(bool))
+                return (bool)p.GetValue(obj);
+            FieldInfo f = t.GetField(fieldName, flags);
+            if (f != null && f.FieldType == typeof(bool))
+                return (bool)f.GetValue(obj);
+            return fallback;
+        }
+
+        private static int ReadInt(object obj, Type t, BindingFlags flags, string propName, string fieldName, int fallback)
+        {
+            PropertyInfo p = t.GetProperty(propName, flags);
+            if (p != null && (p.PropertyType == typeof(int) || p.PropertyType.IsEnum))
+                return Convert.ToInt32(p.GetValue(obj));
+            FieldInfo f = t.GetField(fieldName, flags);
+            if (f != null && (f.FieldType == typeof(int) || f.FieldType.IsEnum))
+                return Convert.ToInt32(f.GetValue(obj));
+            return fallback;
         }
     }
 }

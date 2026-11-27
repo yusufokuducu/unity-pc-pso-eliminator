@@ -2,27 +2,24 @@
 
 All notable changes to `com.yusufokuducu.pc-pso-eliminator` are documented in this file.
 
+## [2.0.0] - 2026-11-26
+
+### Added
+- **Unity 6 `GraphicsStateCollection` Live Tracing & Cache-Miss Hitch Attribution (`GraphicsStatePsoTracer`)**:
+  - Live `BeginTrace` / `EndTrace`, `JobHandle`-backed progressive PSO warmup, runtime `cacheMissCollection` inspection, and one-click `MergeCacheMissesIntoCollection` inside `AutoFixAndOptimizeManifest`.
+- **Build-Scenes Dependency Crawler & URP 17 / HDRP Global Keyword Matrix (`SceneShaderVariantHarvester`)**:
+  - `HarvestBuildScenesToManifest` scans transitive `.mat` dependencies of enabled `EditorBuildSettings.scenes` (avoiding unused prototype material bloat) and intersects with active URP 17 (`Forward+`, `Deferred+`, `DOTS_INSTANCING_ON`, cascades, soft shadows) and fog global keywords.
+- **Full SRP Multi-Pass & Optional `AsyncGPUReadback` Prewarmer (`AsyncPsoWarmupOrchestrator`)**:
+  - Warms up all non-editor runtime shader passes (`UniversalForward`, `ShadowCaster`, `DepthOnly`, `DepthNormals`, `GBuffer`, `MotionVectors`) with optional non-blocking `AsyncGPUReadback` batch synchronization.
+- **Dual-Channel Live MCP Server, Virtualized UI Toolkit & CI Gates**:
+  - Unity 6 `[CliCommand]` bindings (`PsoEliminatorPipelineCommands`) + loopback `127.0.0.1` HTTP server (`PsoEliminatorMcpLiveServer`), 20,000+ row `MultiColumnListView`, Light/Dark `PsoEliminatorTheme.uss`, `Painter2D` `PsoPassDistributionChartElement`, `-failOnCritical` CI gate, `Samples~/PsoWarmupDemo`, and complete Unity `.meta` files.
+
+### Fixed
+- Fixed Unity `6000.6.0f1` compilation errors caused by non-existent `PassType.DepthOnly`, read-only `ShaderVariantCollection` test properties, `Material`/`Shader` constructors, and `FindFirstObjectByType` deprecation warnings.
+- Removed the `Mathf.Min(mat.passCount, 4)` pass cap that previously skipped URP `DepthNormals` (pass 4) and `MotionVectors` (pass 7) PSOs.
+
 ## [1.2.0] - 2026-11-18
-
-### Added
-- **Modern UI Toolkit (`CreateGUI`) PassType Distribution Heatmap Dashboard**:
-  - Upgraded `PsoEliminatorWindow` with `UnityEngine.UIElements` (`VisualElement`, stacked horizontal `PassType` distribution heatmap bar, 64-bit FNV-1a driver & manifest fingerprint card, interactive search + `PassType` filter buttons, and one-click `Auto-Fix & Deduplicate Manifest`) while preserving `OnGUI` fallback compatibility.
-- **MCP (Model Context Protocol) & AI Agent JSON-RPC 2.0 Bridge (`PsoEliminatorMcpBridge`)**:
-  - Full JSON-RPC 2.0 server dispatcher (`HandleJsonRpcRequest`) supporting `initialize`, `tools/list`, and `tools/call` for AI coding assistants (Cursor, Claude, Antigravity).
-  - Implemented `pso_eliminator.inspect_manifest`, `pso_eliminator.harvest_project_materials`, `pso_eliminator.autofix_manifest`, and `pso_eliminator.analyze_runtime_hitches`.
-  - Added automated manifest optimizer (`AutoFixAndOptimizeManifest`) that deduplicates variant records, canonically sorts keywords, prunes invalid/unsupported materials, and normalizes MSAA sample counts (`1, 2, 4, 8`) and RenderTarget profiles.
-  - Added `SceneShaderVariantHarvester.RunMcpAuditJson()` batchmode entrypoint exporting `Logs/PsoWarmupMcpReport.json`.
-- **GitHub Actions CI & OpenUPM Metadata**:
-  - Added `.github/workflows/ci.yml` running the standalone `.NET 8` NUnit test suite on every push and pull request.
-  - Added OpenUPM-compliant metadata (`documentationUrl`, `changelogUrl`, `licensesUrl`) to `package.json`.
-
-## [1.1.0] - 2026-11-18
-
-### Added
-- Multi-MSAA (`1x`, `2x`, `4x`, `8x`) and skinned-mesh (`BoneWeight`) offscreen draw-state binding in `AsyncPsoWarmupOrchestrator` so DX12/Vulkan drivers compile both static and skinned hardware PSOs across MSAA targets.
-- Incorporated `renderTargetProfiles` and `msaaSampleCounts` into `ComputeDriverAndManifestFingerprint`.
+- Added UI Toolkit PassType heatmap, MCP JSON-RPC 2.0 optimizer bridge, and GitHub Actions CI.
 
 ## [1.0.0] - 2026-11-18
-
-### Added
-- Initial release of `AsyncPsoWarmupOrchestrator`, `PsoWarmupManifest`, `SceneShaderVariantHarvester`, and `PsoEliminatorWindow`.
+- Initial release.

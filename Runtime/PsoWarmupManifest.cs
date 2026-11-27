@@ -18,6 +18,8 @@ namespace YusufOkuducu.PcPsoEliminator
     {
         public string shaderName;
         public PassType passType;
+        public string lightModePassName;
+        public int passIndex;
         public string[] keywords;
         public string sourceAssetPath;
 
@@ -51,12 +53,14 @@ namespace YusufOkuducu.PcPsoEliminator
         public string GetCanonicalKey()
         {
             string sName = (shaderName ?? string.Empty).Trim();
+            string lm = (lightModePassName ?? string.Empty).Trim();
+            string passToken = string.IsNullOrEmpty(lm) ? passType.ToString() : $"{passType}:{lm}";
             string[] normalized = NormalizeKeywords(keywords);
             if (normalized.Length == 0)
-                return $"{sName}|{passType}|";
+                return $"{sName}|{passToken}|";
 
             string joined = string.Join(";", normalized);
-            return $"{sName}|{passType}|{joined}";
+            return $"{sName}|{passToken}|{joined}";
         }
     }
 
@@ -66,8 +70,13 @@ namespace YusufOkuducu.PcPsoEliminator
     public sealed class PsoWarmupManifest : ScriptableObject
     {
         public ShaderVariantCollection variantCollection;
+#if UNITY_6000_0_OR_NEWER || YUSUF_DOTNET_TESTS
+        public GraphicsStateCollection graphicsStateCollection;
+#endif
+        public string graphicsStateFilePath;
         public List<Material> hardwareDrawWarmupMaterials = new List<Material>();
         public List<HarvestedVariantRecord> harvestedRecords = new List<HarvestedVariantRecord>();
+        public List<string> activePipelineGlobalKeywords = new List<string>();
 
         [Header("DX12 / Vulkan Hardware RenderTarget State Profiles")]
         public List<PsoRenderTargetProfile> renderTargetProfiles = new List<PsoRenderTargetProfile>
@@ -79,13 +88,10 @@ namespace YusufOkuducu.PcPsoEliminator
         public List<int> msaaSampleCounts = new List<int> { 1 };
 
         public string lastHarvestTimestampUtc;
+        public string harvestScopeSummary = "BuildScenes";
         public int uniqueShaderCount;
         public int uniqueMaterialCount;
 
-        /// <summary>
-        /// Deduplicates and canonically sorts harvested variant records in-place.
-        /// Returns the number of duplicate records removed.
-        /// </summary>
         public int DeduplicateAndSortRecords()
         {
             if (harvestedRecords == null || harvestedRecords.Count == 0)
@@ -102,6 +108,7 @@ namespace YusufOkuducu.PcPsoEliminator
                     continue;
 
                 rec.shaderName = rec.shaderName.Trim();
+                rec.lightModePassName = (rec.lightModePassName ?? string.Empty).Trim();
                 rec.keywords = HarvestedVariantRecord.NormalizeKeywords(rec.keywords);
 
                 string key = rec.GetCanonicalKey();
@@ -124,11 +131,6 @@ namespace YusufOkuducu.PcPsoEliminator
             return initialCount - cleanList.Count;
         }
 
-        /// <summary>
-        /// Computes a deterministic 64-bit FNV-1a hex fingerprint combining the current PC GPU driver
-        /// identity, RenderTarget format/MSAA profiles, and all harvested PSO variant records.
-        /// Used to detect driver updates or manifest changes that invalidate DX12/Vulkan PSO caches.
-        /// </summary>
         public string ComputeDriverAndManifestFingerprint(
             string gpuDeviceName,
             string gpuDriverVersion,
@@ -179,12 +181,12 @@ namespace YusufOkuducu.PcPsoEliminator
             var sb = new StringBuilder();
             sb.AppendLine("# PC DX12 / Vulkan PSO Warmup Manifest Report");
             sb.AppendLine();
-            sb.AppendLine($"- **Last Harvest (UTC)**: `{lastHarvestTimestampUtc ?? "N/A"}`");
+            sb.AppendLine($"- **Last Harvest (UTC)**: `{lastHarvestTimestampUtc ?? "N/A"}` (Scope: `{harvestScopeSummary ?? "BuildScenes"}`)");
             sb.AppendLine($"- **Unique Shaders**: {uniqueShaderCount}");
             sb.AppendLine($"- **Hardware Draw Materials**: {uniqueMaterialCount}");
             sb.AppendLine($"- **Harvested PSO Variants**: {(harvestedRecords != null ? harvestedRecords.Count : 0)}");
             sb.AppendLine();
-            sb.AppendLine("| Shader | PassType | Keywords | Source Asset |");
+            sb.AppendLine("| Shader | PassType / LightMode | Keywords | Source Asset |");
             sb.AppendLine("|---|---|---|---|");
 
             if (harvestedRecords != null)
@@ -195,8 +197,11 @@ namespace YusufOkuducu.PcPsoEliminator
                     string kw = (r.keywords != null && r.keywords.Length > 0)
                         ? string.Join(" ", r.keywords)
                         : "_<None>_";
+                    string passDesc = string.IsNullOrEmpty(r.lightModePassName)
+                        ? r.passType.ToString()
+                        : $"{r.passType} ({r.lightModePassName})";
                     sb.Append("| `").Append(r.shaderName).Append("` | `")
-                      .Append(r.passType).Append("` | ")
+                      .Append(passDesc).Append("` | ")
                       .Append(kw).Append(" | `")
                       .Append(r.sourceAssetPath ?? string.Empty).AppendLine("` |");
                 }

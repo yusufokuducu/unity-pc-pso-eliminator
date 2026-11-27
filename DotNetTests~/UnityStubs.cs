@@ -1,14 +1,41 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
+using Unity.Jobs;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
+namespace Unity.Jobs
+{
+    public struct JobHandle
+    {
+        public bool IsCompleted => true;
+        public void Complete() { }
+    }
+}
+
 namespace UnityEngine
 {
+    [Flags]
     public enum HideFlags
     {
         None = 0,
         HideAndDontSave = 61
+    }
+
+    public enum RuntimePlatform
+    {
+        WindowsEditor = 7,
+        WindowsPlayer = 2,
+        LinuxPlayer = 13
+    }
+
+    public enum FogMode
+    {
+        Linear = 1,
+        Exponential = 2,
+        ExponentialSquared = 3
     }
 
     public class Object
@@ -17,6 +44,7 @@ namespace UnityEngine
         public HideFlags hideFlags { get; set; }
         public static void DestroyImmediate(Object obj) { }
         public static T FindFirstObjectByType<T>() where T : Object => null;
+        public static T FindAnyObjectByType<T>() where T : Object => null;
     }
 
     public class ScriptableObject : Object
@@ -40,32 +68,93 @@ namespace UnityEngine
 
     public sealed class Shader : Object
     {
-        public bool isSupported { get; set; } = true;
+        internal readonly List<(string passName, string lightMode)> _passes = new List<(string, string)>();
+        internal readonly HashSet<string> _declaredKeywords = new HashSet<string>(StringComparer.Ordinal);
+        private readonly bool _supported;
+
+        internal Shader(string name, bool supported = true)
+        {
+            this.name = name ?? "Hidden/InternalErrorShader";
+            _supported = supported;
+            _passes.Add(("UniversalForward", "UniversalForward"));
+        }
+
+        public bool isSupported => _supported;
+        public int passCount => Math.Max(1, _passes.Count);
+        public LocalKeywordSpace keywordSpace => new LocalKeywordSpace(_declaredKeywords);
+
+        public ShaderTagId FindPassTagValue(int passIndex, ShaderTagId tagName)
+        {
+            if (passIndex >= 0 && passIndex < _passes.Count && tagName.name == "LightMode")
+                return new ShaderTagId(_passes[passIndex].lightMode);
+            return new ShaderTagId(string.Empty);
+        }
+
+        public static Shader Find(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return null;
+            bool supported = name.IndexOf("Broken", StringComparison.OrdinalIgnoreCase) < 0 &&
+                             name.IndexOf("Unsupported", StringComparison.OrdinalIgnoreCase) < 0;
+            return new Shader(name, supported);
+        }
     }
 
     public sealed class Material : Object
     {
         public Shader shader { get; set; }
         public string[] shaderKeywords { get; set; } = Array.Empty<string>();
-        public int passCount { get; set; } = 1;
+        public int passCount => shader != null ? shader.passCount : 1;
+
+        public Material(Shader shader)
+        {
+            this.shader = shader;
+            name = shader != null ? shader.name : "Material";
+        }
+
+        public string GetPassName(int pass)
+        {
+            if (shader != null && pass >= 0 && pass < shader._passes.Count)
+                return shader._passes[pass].passName;
+            return pass == 0 ? "UniversalForward" : $"Pass{pass}";
+        }
     }
 
     public sealed class ShaderVariantCollection : Object
     {
         public struct ShaderVariant
         {
-            public ShaderVariant(Shader shader, PassType passType, params string[] keywords) { }
+            public Shader shader;
+            public PassType passType;
+            public string[] keywords;
+
+            public ShaderVariant(Shader shader, PassType passType, params string[] keywords)
+            {
+                this.shader = shader;
+                this.passType = passType;
+                this.keywords = keywords ?? Array.Empty<string>();
+            }
         }
 
-        public int variantCount { get; set; }
-        public int warmedUpVariantCount { get; set; }
-        public bool isWarmedUp => warmedUpVariantCount >= variantCount;
-        public void Clear() { variantCount = 0; warmedUpVariantCount = 0; }
-        public bool Add(ShaderVariant variant) { variantCount++; return true; }
-        public bool WarmUpProgressively(int count) { warmedUpVariantCount = Math.Min(variantCount, warmedUpVariantCount + count); return isWarmedUp; }
+        private int _variantCount;
+        private int _warmedUpCount;
+
+        public int variantCount => _variantCount;
+        public int warmedUpVariantCount => _warmedUpCount;
+        public bool isWarmedUp => _warmedUpCount >= _variantCount;
+
+        public void Clear() { _variantCount = 0; _warmedUpCount = 0; }
+        public bool Add(ShaderVariant variant) { _variantCount++; return true; }
+        public bool WarmUpProgressively(int count)
+        {
+            _warmedUpCount = Math.Min(_variantCount, _warmedUpCount + Math.Max(1, count));
+            return isWarmedUp;
+        }
     }
 
-    public sealed class RenderTexture : Object
+    public class Texture : Object { }
+
+    public sealed class RenderTexture : Texture
     {
         public int antiAliasing { get; set; } = 1;
         public RenderTexture(int width, int height, int depth, GraphicsFormat format) { }
@@ -94,7 +183,12 @@ namespace UnityEngine
 
     public static class Graphics
     {
-        public static void ExecuteCommandBuffer(CommandBuffer buffer) { }
+        public static int LastExecutedDrawCallCount { get; internal set; }
+        public static void ExecuteCommandBuffer(CommandBuffer buffer)
+        {
+            if (buffer != null)
+                LastExecutedDrawCallCount = buffer.RecordedDrawMeshCalls;
+        }
     }
 
     public static class SystemInfo
@@ -102,6 +196,19 @@ namespace UnityEngine
         public static GraphicsDeviceType graphicsDeviceType => GraphicsDeviceType.Direct3D12;
         public static string graphicsDeviceName => "Stub DX12 GPU";
         public static string graphicsDeviceVersion => "1.0.0";
+        public static bool supportsAsyncGPUReadback => true;
+    }
+
+    public static class Application
+    {
+        public static bool isBatchMode => false;
+        public static RuntimePlatform platform => RuntimePlatform.WindowsPlayer;
+    }
+
+    public static class RenderSettings
+    {
+        public static bool fog { get; set; }
+        public static FogMode fogMode { get; set; } = FogMode.ExponentialSquared;
     }
 
     [AttributeUsage(AttributeTargets.Class)]
@@ -134,6 +241,12 @@ namespace UnityEngine
 
     [AttributeUsage(AttributeTargets.Field)]
     public sealed class SerializeField : Attribute { }
+
+    public struct Rect
+    {
+        public float x, y, width, height;
+        public Rect(float x, float y, float w, float h) { this.x = x; this.y = y; width = w; height = h; }
+    }
 
     public struct Vector2
     {
@@ -199,10 +312,11 @@ namespace UnityEngine
     public static class Debug
     {
         public static void Log(object message) { }
+        public static void LogWarning(object message) { }
+        public static void LogError(object message) { }
     }
 
     public sealed class GUIStyle { }
-
     public sealed class GUILayoutOption { }
 
     public static class GUILayout
@@ -232,25 +346,221 @@ namespace UnityEngine.Rendering
         Vulkan = 21
     }
 
+    // Matches real UnityEngine.Rendering.PassType (NO fake DepthOnly!)
     public enum PassType
     {
         Normal = 0,
         ForwardBase = 4,
         ForwardAdd = 5,
         ShadowCaster = 8,
+        Deferred = 10,
         Meta = 11,
+        MotionVectors = 12,
         ScriptableRenderPipeline = 13,
-        DepthOnly = 15
+        ScriptableRenderPipelineDefaultUnlit = 14
+    }
+
+    public struct ShaderTagId
+    {
+        public string name { get; }
+        public ShaderTagId(string name) { this.name = name ?? string.Empty; }
+    }
+
+    public struct PassIdentifier
+    {
+        public uint SubshaderIndex { get; }
+        public uint PassIndex { get; }
+        public PassIdentifier(uint subshaderIndex, uint passIndex)
+        {
+            SubshaderIndex = subshaderIndex;
+            PassIndex = passIndex;
+        }
+    }
+
+    public struct LocalKeyword
+    {
+        public string name { get; }
+        public bool isValid { get; }
+        public LocalKeyword(Shader shader, string name)
+        {
+            this.name = name ?? string.Empty;
+            isValid = !string.IsNullOrEmpty(name);
+        }
+        internal LocalKeyword(string name, bool valid)
+        {
+            this.name = name ?? string.Empty;
+            isValid = valid;
+        }
+    }
+
+    public struct LocalKeywordSpace
+    {
+        private readonly HashSet<string> _keywords;
+        internal LocalKeywordSpace(HashSet<string> keywords) { _keywords = keywords; }
+        public LocalKeyword FindKeyword(string name)
+        {
+            bool valid = _keywords != null && !string.IsNullOrEmpty(name) && _keywords.Contains(name);
+            return new LocalKeyword(name, valid);
+        }
+    }
+
+    public struct GlobalKeyword
+    {
+        public string name { get; }
+        private GlobalKeyword(string name) { this.name = name ?? string.Empty; }
+        public static GlobalKeyword Create(string name) => new GlobalKeyword(name);
+    }
+
+    public struct AsyncGPUReadbackRequest
+    {
+        public bool done => true;
+        public bool hasError => false;
+    }
+
+    public static class AsyncGPUReadback
+    {
+        public static AsyncGPUReadbackRequest Request(UnityEngine.Texture src) => new AsyncGPUReadbackRequest();
+    }
+
+    public abstract class RenderPipeline
+    {
+        protected virtual void Render(object context, UnityEngine.Object[] cameras) { }
+    }
+
+    public abstract class RenderPipelineAsset : UnityEngine.ScriptableObject
+    {
+        protected abstract RenderPipeline CreatePipeline();
+    }
+
+    public static class GraphicsSettings
+    {
+        public static RenderPipelineAsset currentRenderPipeline { get; set; }
+    }
+
+    public sealed class GraphicsStateCollection : UnityEngine.Object
+    {
+        public struct ShaderVariant
+        {
+            public UnityEngine.Shader shader;
+            public PassIdentifier passId;
+            public LocalKeyword[] keywords;
+
+            public ShaderVariant(UnityEngine.Shader shader, PassIdentifier passId, LocalKeyword[] keywords)
+            {
+                this.shader = shader;
+                this.passId = passId;
+                this.keywords = keywords ?? Array.Empty<LocalKeyword>();
+            }
+        }
+
+        private readonly List<ShaderVariant> _variants = new List<ShaderVariant>();
+        private GraphicsStateCollection _cacheMisses;
+        private int _completedWarmup;
+        private bool _isTracing;
+
+        public GraphicsDeviceType graphicsDeviceType { get; set; }
+        public UnityEngine.RuntimePlatform runtimePlatform { get; set; }
+        public bool isTracing => _isTracing;
+        public int variantCount => _variants.Count;
+        public int totalGraphicsStateCount => _variants.Count;
+        public int completedWarmupCount => _completedWarmup;
+        public bool isWarmedUp => _completedWarmup >= totalGraphicsStateCount;
+        public GraphicsStateCollection cacheMissCollection => _cacheMisses ?? (_cacheMisses = new GraphicsStateCollection());
+
+        public bool BeginTrace() { _isTracing = true; return true; }
+        public void EndTrace() { _isTracing = false; }
+        public bool SaveToFile(string filePath) => !string.IsNullOrWhiteSpace(filePath);
+
+        public bool AddVariant(UnityEngine.Material mat, PassIdentifier passId)
+        {
+            if (mat == null || mat.shader == null) return false;
+            _variants.Add(new ShaderVariant(mat.shader, passId, Array.Empty<LocalKeyword>()));
+            return true;
+        }
+
+        public bool AddVariant(UnityEngine.Material mat, PassIdentifier passId, GlobalKeyword[] keywords)
+        {
+            if (mat == null || mat.shader == null) return false;
+            var local = new LocalKeyword[keywords != null ? keywords.Length : 0];
+            if (keywords != null)
+            {
+                for (int i = 0; i < keywords.Length; i++)
+                    local[i] = new LocalKeyword(mat.shader, keywords[i].name);
+            }
+            _variants.Add(new ShaderVariant(mat.shader, passId, local));
+            return true;
+        }
+
+        public bool AddVariant(ShaderVariant v)
+        {
+            _variants.Add(v);
+            return true;
+        }
+
+        public void GetVariants(List<ShaderVariant> results)
+        {
+            if (results == null) return;
+            results.Clear();
+            results.AddRange(_variants);
+        }
+
+        public int GetGraphicsStateCountForVariant(ShaderVariant variant) => 1;
+
+        public void ClearVariants()
+        {
+            _variants.Clear();
+            _completedWarmup = 0;
+        }
+
+        public void Append(GraphicsStateCollection other)
+        {
+            if (other == null) return;
+            _variants.AddRange(other._variants);
+        }
+
+        public void EraseCacheMissCollection()
+        {
+            _cacheMisses?.ClearVariants();
+        }
+
+        public JobHandle WarmUpProgressively(int count, JobHandle dependency = default)
+        {
+            _completedWarmup = Math.Min(totalGraphicsStateCount, _completedWarmup + Math.Max(1, count));
+            return default;
+        }
     }
 
     public sealed class CommandBuffer : IDisposable
     {
         public string name { get; set; }
-        public void Clear() { }
+        public int RecordedDrawMeshCalls { get; private set; }
+        public void Clear() { RecordedDrawMeshCalls = 0; }
         public void SetRenderTarget(UnityEngine.RenderTexture rt) { }
         public void ClearRenderTarget(bool clearDepth, bool clearColor, UnityEngine.Color backgroundColor) { }
-        public void DrawMesh(UnityEngine.Mesh mesh, UnityEngine.Matrix4x4 matrix, UnityEngine.Material material, int submeshIndex, int shaderPass) { }
+        public void DrawMesh(UnityEngine.Mesh mesh, UnityEngine.Matrix4x4 matrix, UnityEngine.Material material, int submeshIndex, int shaderPass)
+        {
+            RecordedDrawMeshCalls++;
+        }
         public void Dispose() { }
+    }
+}
+
+namespace Unity.Pipeline.Commands
+{
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class CliCommandAttribute : Attribute
+    {
+        public bool MainThreadRequired { get; set; } = true;
+        public string[] Tags { get; set; }
+        public CliCommandAttribute(string name, string description = "") { }
+        public CliCommandAttribute(string group, string name, string description = "") { }
+    }
+
+    [AttributeUsage(AttributeTargets.Parameter)]
+    public sealed class CliArgAttribute : Attribute
+    {
+        public bool Required { get; set; }
+        public CliArgAttribute(string name, string description = "") { }
     }
 }
 
@@ -262,6 +572,80 @@ namespace UnityEditor
     public sealed class MenuItem : Attribute
     {
         public MenuItem(string itemName) { }
+    }
+
+    public sealed class EditorBuildSettingsScene
+    {
+        public string path { get; set; }
+        public bool enabled { get; set; }
+        public EditorBuildSettingsScene() { }
+        public EditorBuildSettingsScene(string path, bool enabled) { this.path = path; this.enabled = enabled; }
+    }
+
+    public static class EditorBuildSettings
+    {
+        public static EditorBuildSettingsScene[] scenes { get; set; } = Array.Empty<EditorBuildSettingsScene>();
+    }
+
+    public static class EditorApplication
+    {
+        public static Action update;
+        public static void Exit(int returnValue) { }
+    }
+
+    public static class AssemblyReloadEvents
+    {
+        public static Action beforeAssemblyReload;
+    }
+
+    public static class EditorGUIUtility
+    {
+        public static bool isProSkin => true;
+    }
+
+    public static class ShaderUtil
+    {
+        public static UnityEngine.Shader CreateShaderAsset(string source, bool performUpkeep = false)
+        {
+            string shaderName = "Custom/GeneratedTestShader";
+            Match nm = Regex.Match(source ?? string.Empty, @"Shader\s+""([^""]+)""");
+            if (nm.Success)
+                shaderName = nm.Groups[1].Value;
+
+            var shader = new UnityEngine.Shader(shaderName, supported: true);
+            shader._passes.Clear();
+
+            MatchCollection passMatches = Regex.Matches(source ?? string.Empty, @"Pass\s*\{([\s\S]*?)\n\s*\}", RegexOptions.Multiline);
+            if (passMatches.Count == 0)
+            {
+                shader._passes.Add(("UniversalForward", "UniversalForward"));
+            }
+            else
+            {
+                for (int i = 0; i < passMatches.Count; i++)
+                {
+                    string body = passMatches[i].Groups[1].Value;
+                    Match pName = Regex.Match(body, @"Name\s+""([^""]+)""");
+                    Match lmName = Regex.Match(body, @"""LightMode""\s*=\s*""([^""]+)""");
+                    string resolvedName = pName.Success ? pName.Groups[1].Value : $"Pass{i}";
+                    string resolvedLm = lmName.Success ? lmName.Groups[1].Value : resolvedName;
+                    shader._passes.Add((resolvedName, resolvedLm));
+                }
+            }
+
+            MatchCollection pragmas = Regex.Matches(source ?? string.Empty, @"#pragma\s+(?:multi_compile|shader_feature)\w*\s+([^\r\n]+)");
+            for (int p = 0; p < pragmas.Count; p++)
+            {
+                string[] toks = pragmas[p].Groups[1].Value.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int k = 0; k < toks.Length; k++)
+                {
+                    if (toks[k] != "_")
+                        shader._declaredKeywords.Add(toks[k].Trim());
+                }
+            }
+
+            return shader;
+        }
     }
 
     public class EditorWindow : UnityEngine.ScriptableObject
@@ -309,12 +693,14 @@ namespace UnityEditor
     public static class Undo
     {
         public static void RegisterCreatedObjectUndo(UnityEngine.Object obj, string name) { }
+        public static void RecordObject(UnityEngine.Object obj, string name) { }
     }
 
     public static class AssetDatabase
     {
         public static string[] FindAssets(string filter) => Array.Empty<string>();
         public static string GUIDToAssetPath(string guid) => string.Empty;
+        public static string[] GetDependencies(string[] pathNames, bool recursive = true) => Array.Empty<string>();
         public static T LoadAssetAtPath<T>(string assetPath) where T : UnityEngine.Object => null;
         public static string GetAssetPath(UnityEngine.Object assetObject) => string.Empty;
         public static void CreateAsset(UnityEngine.Object asset, string path) { }
@@ -330,6 +716,34 @@ namespace UnityEngine.UIElements
     public enum Wrap { NoWrap, Wrap, WrapReverse }
     public enum WhiteSpace { Normal, NoWrap }
     public enum HelpBoxMessageType { None, Info, Warning, Error }
+    public enum CollectionVirtualizationMethod { FixedHeight, DynamicHeight }
+    public enum SelectionType { None, Single, Multiple }
+    public enum AlternatingRowBackground { None, ContentOnly, All }
+
+    public sealed class StyleSheet : UnityEngine.ScriptableObject { }
+
+    public sealed class VisualElementStyleSheetSet
+    {
+        public void Add(StyleSheet styleSheet) { }
+    }
+
+    public sealed class Painter2D
+    {
+        public float lineWidth { get; set; }
+        public UnityEngine.Color strokeColor { get; set; }
+        public UnityEngine.Color fillColor { get; set; }
+        public void BeginPath() { }
+        public void MoveTo(UnityEngine.Vector2 pos) { }
+        public void LineTo(UnityEngine.Vector2 pos) { }
+        public void ClosePath() { }
+        public void Stroke() { }
+        public void Fill() { }
+    }
+
+    public sealed class MeshGenerationContext
+    {
+        public Painter2D painter2D { get; } = new Painter2D();
+    }
 
     public struct Length
     {
@@ -392,7 +806,6 @@ namespace UnityEngine.UIElements
         public StyleLength paddingRight { get; set; }
         public StyleLength borderTopWidth { get; set; }
         public StyleLength borderBottomWidth { get; set; }
-        public StyleLength borderLeftWidth { get; set; }
         public StyleLength borderRightWidth { get; set; }
         public StyleColor backgroundColor { get; set; }
         public StyleColor borderTopColor { get; set; }
@@ -407,13 +820,49 @@ namespace UnityEngine.UIElements
     public class VisualElement
     {
         private readonly List<VisualElement> _children = new List<VisualElement>();
+        private readonly HashSet<string> _classes = new HashSet<string>(StringComparer.Ordinal);
         public string name { get; set; } = string.Empty;
         public string tooltip { get; set; } = string.Empty;
+        public object userData { get; set; }
+        public UnityEngine.Rect contentRect { get; set; } = new UnityEngine.Rect(0, 0, 320, 24);
+        public Action<MeshGenerationContext> generateVisualContent { get; set; }
+        public VisualElementStyleSheetSet styleSheets { get; set; } = new VisualElementStyleSheetSet();
         public IStyle style { get; } = new IStyle();
         public int childCount => _children.Count;
         public IReadOnlyList<VisualElement> Children => _children;
         public void Add(VisualElement child) { if (child != null) _children.Add(child); }
         public void Clear() => _children.Clear();
+        public void AddToClassList(string className) { if (!string.IsNullOrEmpty(className)) _classes.Add(className); }
+        public void MarkDirtyRepaint() { }
+    }
+
+    public sealed class Column
+    {
+        public string name { get; set; }
+        public string title { get; set; }
+        public Length width { get; set; }
+        public Length minWidth { get; set; }
+        public bool stretchable { get; set; }
+        public Func<VisualElement> makeCell { get; set; }
+        public Action<VisualElement, int> bindCell { get; set; }
+    }
+
+    public sealed class Columns
+    {
+        private readonly List<Column> _cols = new List<Column>();
+        public int Count => _cols.Count;
+        public void Add(Column c) { if (c != null) _cols.Add(c); }
+    }
+
+    public class MultiColumnListView : VisualElement
+    {
+        public float fixedItemHeight { get; set; } = 24f;
+        public CollectionVirtualizationMethod virtualizationMethod { get; set; }
+        public SelectionType selectionType { get; set; }
+        public AlternatingRowBackground showAlternatingRowBackgrounds { get; set; }
+        public Columns columns { get; } = new Columns();
+        public IList itemsSource { get; set; }
+        public void Rebuild() { }
     }
 
     public class Label : VisualElement
@@ -425,11 +874,11 @@ namespace UnityEngine.UIElements
 
     public class Button : VisualElement
     {
-        private readonly Action _clickEvent;
+        public event Action clicked;
         public string text { get; set; }
         public Button() : this(null) { }
-        public Button(Action clickEvent) { _clickEvent = clickEvent; }
-        public void InvokeClick() => _clickEvent?.Invoke();
+        public Button(Action clickEvent) { if (clickEvent != null) clicked += clickEvent; }
+        public void InvokeClick() => clicked?.Invoke();
     }
 
     public sealed class ChangeEvent<T>
