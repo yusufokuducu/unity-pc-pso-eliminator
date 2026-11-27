@@ -413,7 +413,7 @@ Shader ""Custom/PsoTestMultiPassLit""
         }
 
         [Test]
-        public async Task McpBridge_And_LiveLoopbackServer_EnforceNotificationsResourcesAndAuthSecurity()
+        public void McpBridge_And_LiveLoopbackServer_EnforceNotificationsResourcesAndAuthSecurity()
         {
             var manifest = ScriptableObject.CreateInstance<PsoWarmupManifest>();
             try
@@ -439,37 +439,40 @@ Shader ""Custom/PsoTestMultiPassLit""
                 StringAssert.Contains(PsoEliminatorMcpBridge.LatestReportResourceUri, PsoEliminatorMcpBridge.HandleJsonRpcRequest(
                     @"{""jsonrpc"":""2.0"",""id"":3,""method"":""resources/list""}", manifest));
 
-                using (var server = new PsoEliminatorMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
+                Task.Run(async () =>
                 {
-                    server.Start(0, "pso-token-xyz");
-                    using (var http = new HttpClient())
+                    using (var server = new PsoEliminatorMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
                     {
-                        var unauth = await http.PostAsync(
-                            server.EndpointUrl,
-                            new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
-                        Assert.AreEqual(HttpStatusCode.Unauthorized, unauth.StatusCode);
-
-                        var badOrigin = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                        server.Start(0, "pso-token-xyz");
+                        using (var http = new HttpClient())
                         {
-                            Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json")
-                        };
-                        badOrigin.Headers.Add("Authorization", "Bearer pso-token-xyz");
-                        badOrigin.Headers.Add("Origin", "https://attacker.invalid");
-                        var badResp = await http.SendAsync(badOrigin);
-                        Assert.AreEqual(HttpStatusCode.Forbidden, badResp.StatusCode);
+                            var unauth = await http.PostAsync(
+                                server.EndpointUrl,
+                                new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
+                            Assert.AreEqual(HttpStatusCode.Unauthorized, unauth.StatusCode);
 
-                        var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
-                        {
-                            Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":4,""method"":""tools/list""}", Encoding.UTF8, "application/json")
-                        };
-                        okReq.Headers.Add("Authorization", "Bearer pso-token-xyz");
-                        var okResp = await http.SendAsync(okReq);
-                        Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
-                        string body = await okResp.Content.ReadAsStringAsync();
-                        StringAssert.Contains("pso_eliminator.harvest_build_scenes", body);
-                        StringAssert.Contains("pso_eliminator.inspect_cache_misses", body);
+                            var badOrigin = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                            {
+                                Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json")
+                            };
+                            badOrigin.Headers.Add("Authorization", "Bearer pso-token-xyz");
+                            badOrigin.Headers.Add("Origin", "https://attacker.invalid");
+                            var badResp = await http.SendAsync(badOrigin);
+                            Assert.AreEqual(HttpStatusCode.Forbidden, badResp.StatusCode);
+
+                            var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                            {
+                                Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":4,""method"":""tools/list""}", Encoding.UTF8, "application/json")
+                            };
+                            okReq.Headers.Add("Authorization", "Bearer pso-token-xyz");
+                            var okResp = await http.SendAsync(okReq);
+                            Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
+                            string body = await okResp.Content.ReadAsStringAsync();
+                            StringAssert.Contains("pso_eliminator.harvest_build_scenes", body);
+                            StringAssert.Contains("pso_eliminator.inspect_cache_misses", body);
+                        }
                     }
-                }
+                }).GetAwaiter().GetResult();
             }
             finally
             {
